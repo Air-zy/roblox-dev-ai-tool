@@ -14,9 +14,18 @@ REFER TO https://create.roblox.com/docs/llms.txt for complex roblox stuff
 - refer to roblox docs when dealing with complex UI classes
 
 ### references
-- Claude Code's own source, leaked with the v2.1.88 sourcemap — read it before
-  copying or claiming its behaviour: https://github.com/davccavalcante/claude-code-leaked
-  (loop in `src/query.ts`, pacing in `src/query/tokenBudget.ts`). `curl` the raw
+- Claude Code's behaviour — check before copying or claiming it, and cite a
+  version, not a source path: npm has shipped a native binary since 2.1.113, so
+  there is no readable source after 2.1.112.
+  - changelog: https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md
+  - docs, every page also served as `.md`: https://code.claude.com/docs/llms.txt
+  - wire details of one build (secondary, dated):
+    https://github.com/router-for-me/CLIProxyAPI (`internal/runtime/executor/claude_*`),
+    https://github.com/wtfwhs/tengu-decoded
+  - the v2.1.88 sourcemap leak, history only:
+    https://github.com/davccavalcante/claude-code-leaked
+- Codex: https://github.com/openai/codex, `codex-rs/` at a release tag (last
+  audited `rust-v0.178.0`, 2026-12-15, see CODEX_FIDELITY.md). `curl` the raw
   files.
 - Fine-grained tool streaming, incl. tool JSON truncated by `max_tokens`:
   https://docs.claude.com/en/docs/agents-and-tools/tool-use/fine-grained-tool-streaming

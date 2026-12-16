@@ -31,6 +31,30 @@ committed 2026-09-06 21:07 UTC. The protocol-critical sources are:
 - [`core/stream_events_utils.rs`](https://github.com/openai/codex/blob/8d7cc24a87f4aa66aa434eb4f25f4f4bafc0e0a9/codex-rs/core/src/stream_events_utils.rs)
 - [`backend-client/client/rate_limit_resets.rs`](https://github.com/openai/codex/blob/8d7cc24a87f4aa66aa434eb4f25f4f4bafc0e0a9/codex-rs/backend-client/src/client/rate_limit_resets.rs)
 
+**Partly re-checked on 2026-12-16** against
+[`1009efd55b938f3e7c7e04d2ca19e4e54b2d389d`](https://github.com/openai/codex/tree/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d)
+(tag `rust-v0.178.0`, 2026-12-15). Only the rows that cite it were re-read;
+everything else still stands as audited at `8d7cc24`. What moved upstream since
+the first audit:
+
+- base instructions became a leading `developer` input message and the
+  `instructions` field was dropped (#51156, 2026-10-05) — §5, now followed;
+- `parallel_tool_calls` is `true && !use_responses_lite`, which is false for
+  every gpt-6.x and 5.6 model (this was already true at `8d7cc24`; §5 had it
+  wrong) — now followed;
+- new models need `client_version` ≥ 0.177.0 on `/codex/models` — §9, now 0.178.0;
+- efforts now run to `ultra`, plus `persistent` on gpt-6.3-astra — §11.2, not followed;
+- refresh carries an optional `refresh_reason` (#53991), and the request gained
+  `prompt_cache_options`, `request_country` and `x-codex-exclude*` headers — not
+  followed; upstream calls `refresh_reason` diagnostics only;
+- the legacy `/responses/compact` client is gone (#44273); compaction is a
+  `{"type":"compaction_trigger"}` item on an ordinary `/responses` call. This
+  plugin never used either.
+
+Unchanged at `1009efd`: client id, issuer, device-code endpoints and 15-minute
+poll, JSON refresh with the 5-minute/8-day windows, `session-id`,
+`prompt_cache_key`, `store=false`, `include`, `/wham/usage`, and `end_turn`.
+
 OpenAI's public [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
 is useful for the item schema. The ChatGPT subscription route itself is an
 internal Codex contract, so the upstream client is authoritative for that part.
@@ -60,8 +84,7 @@ Codex works at all:
 
 It is not yet transport-identical. Upstream can reuse a turn-scoped WebSocket
 with sticky routing and refreshes model metadata dynamically. We do neither.
-Local calls are also executed sequentially even though the request permits
-parallel calls. Those are the meaningful remaining gaps; they are ranked in §11.
+Those are the meaningful remaining gaps; they are ranked in §11.
 
 ## 2. Hard billing boundary
 
@@ -148,11 +171,12 @@ retry. The stable body is:
 | Field | Ours | Upstream | Assessment |
 |---|---|---|---|
 | `model` | selected model id | model metadata slug | **[exact]** |
-| `instructions` | shared system prompt, omitted when empty | base instructions, serialized empty-safe | **[exact]** |
+| `instructions` | absent | absent since #51156 (2026-10-05) | **[exact]** |
+| `input[0]` | shared system prompt as a `developer` message, one `input_text`; omitted when empty | base instructions as the same item, plus internal content-kind metadata on Responses-lite models | **[exact]**, metadata **[gap, unknown wire key]** |
 | `input` | full translated conversation | formatted rollout ResponseItems | **[adapted]** |
 | `tools` | local function schemas plus optional `web_search` | generated tool registry | **[adapted]** |
 | `tool_choice` | `auto` when tools exist | `auto` | **[exact]** |
-| `parallel_tool_calls` | `true` | normally true when the model supports it | wire **[exact]**, execution **[gap]** |
+| `parallel_tool_calls` | the roster's `!use_responses_lite`; false for unlisted ids | `true && !use_responses_lite`: false for every gpt-6.x and 5.6 model, true for gpt-5.5 | wire **[exact]**, execution on gpt-5.5 **[gap]** |
 | `reasoning` | selected effort, `summary="auto"` | model/config-derived effort and summary | **[adapted]** |
 | `store` | `false` | `false` | **[exact]** |
 | `stream` | `true` | `true` | **[exact]** |
@@ -252,9 +276,10 @@ entries cannot be reconstructed.
 Important differences:
 
 - Upstream starts tool futures as calls complete and can have several in flight.
-  We advertise `parallel_tool_calls=true` but execute the returned array with a
-  sequential Lua loop, then send one output batch. Semantics are preserved;
-  latency and cancellation behavior are not. **[gap]**
+  Only gpt-5.5 is offered parallel calls now (§5); when it returns several, we
+  execute the array with a sequential Lua loop (agent calls aside), then send
+  one output batch. Semantics are preserved; latency and cancellation behavior
+  are not. **[gap]**
 - Upstream treats a stream ending before `response.completed` as an error. The
   shared Roblox stream layer salvages text/items on a clean early close so the UI
   cannot spin forever. That can convert a truncated function call into a parse
@@ -295,10 +320,13 @@ The picker is fetched from `codex/models?client_version=…`, the endpoint
 upstream's models manager reads, filtered by upstream's own picker rule
 (`visibility == "list"`, sorted by `priority`) and cached in plugin settings for
 a day; the curated `OpenAI.MODELS` is the offline fallback. `/model <id>`
-accepts additional Responses-compatible OpenAI ids by pattern. Upstream also
-refreshes on the `x-models-etag` signal and pins `client_version` to its own
-build; this plugin does neither, so a new model can take up to a day to appear,
-and the pinned version has to be bumped by hand. **[partial]**
+accepts additional Responses-compatible OpenAI ids by pattern. `client_version`
+is pinned to a real release (`CLIENT_VERSION`, 0.178.0) because each model
+carries a `minimal_client_version` (gpt-6.3-astra: 0.177.0) that the client
+never checks, so the server presumably filters on it; a cache written under
+another pin is refetched. Upstream sends its own build and also refreshes on
+the `x-models-etag` signal; this plugin bumps by hand and refreshes on the
+clock, so a new model can take up to a day to appear. **[partial]**
 
 Do not replace the picker with an unfiltered public model list. Availability
 alone does not establish Responses, Codex entitlement, tool, reasoning, or web
@@ -387,16 +415,19 @@ Left: refresh on `x-models-etag` instead of the clock, and use the per-model
 
 **Cost today:** a new model can take a day to show, and `max` effort on a model
 that tops out at `xhigh` (e.g. `gpt-5.5`) is sent as-is rather than clamped.
+Upstream's levels also run past ours, to `ultra` and (gpt-6.3-astra only)
+`persistent`; the effort setting is shared by every provider, so offering them
+needs per-provider levels first.
 
 ### 11.3 Make `parallel_tool_calls` honest
 
-Either execute independent tool calls concurrently with deterministic result
-ordering, or send `parallel_tool_calls=false`. Concurrency must preserve Stop,
-one output per call, history pairing, and DataModel safety; not every editing
-tool is safe to overlap.
+Done for every model upstream itself sends `false` for (§5). Left: gpt-5.5,
+which is offered parallel calls and has them run in sequence. Concurrency must
+preserve Stop, one output per call, history pairing, and DataModel safety; not
+every editing tool is safe to overlap.
 
-**Cost today:** multi-read/catalog sweeps take the sum of call latency instead of
-the maximum.
+**Cost today:** on gpt-5.5, multi-read/catalog sweeps take the sum of call
+latency instead of the maximum.
 
 ### 11.4 Decide strict early-close semantics
 

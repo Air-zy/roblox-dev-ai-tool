@@ -163,7 +163,7 @@ end
 -- way of being wrong that costs something real: refusing a 529 wastes the turn,
 -- retrying a 400 wastes the user's time twice, and missing the body-matched
 -- overload means the one error that arrives inside a 200 response is never
--- caught. Chained from every provider's own selfTest, so it runs at startup.
+-- caught. Chained from every provider's own selfTest, so /selftest runs it.
 function Retry.selfTest(): (boolean, string?)
 	if not Retry.isRetryable(429, nil) then return false, "429 is not being retried" end
 	if not Retry.isRetryable(529, nil) then return false, "529 is not being retried" end

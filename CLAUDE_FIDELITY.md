@@ -37,8 +37,8 @@ turn → snipCompact          (:396  collapse, before everything)
 Ours, per `agent/Agent.lua`:
 
 ```
-turn → capTurn/forModel     (:144,:183  cap this turn's results)
-     → clearOldToolResults  (clear old tool results, cold-cache only)
+turn → capTurn/forModel     (cap this turn's results)
+     → clearOldToolResults  (clear old tool results: cold cache, or near the window)
      → request
      → budgetContinuation   (continue the turn, or stop)  [ported]
 ```
@@ -57,14 +57,14 @@ Worth stating first, because the request path is in better shape than the UI is.
 
 | Area | Detail | Status |
 |---|---|---|
-| Thinking continuity | `Agent.lua:995-1014` replays thinking blocks verbatim with their `signature`, never reordered or partly dropped, because the model pauses mid-response to call a tool and resumes the same response. Under `display: "summarized"` the text is a summary and the signature is what the server decrypts. | [verified] |
-| `redacted_thinking` | Matched explicitly (`:1010`) rather than by `type == "thinking"`, so safety-redacted reasoning is not silently dropped and the block run still pairs. | [verified] |
-| Citations | Preserved on text blocks (`:1019`). | [verified] |
+| Thinking continuity | `assemble` in `Agent.lua` replays thinking blocks verbatim with their `signature`, never reordered or partly dropped, because the model pauses mid-response to call a tool and resumes the same response. Under `display: "summarized"` the text is a summary and the signature is what the server decrypts. | [verified] |
+| `redacted_thinking` | Matched explicitly rather than by `type == "thinking"`, so safety-redacted reasoning is not silently dropped and the block run still pairs. | [verified] |
+| Citations | Preserved on text blocks. | [verified] |
 | Microcompact constants | `KEEP_RECENT = 5` and `COLD_AFTER = 60 * 60` are **exactly** their `keepRecent: 5` and `gapThresholdMinutes: 60` (`timeBasedMCConfig.ts:32-33`). Not a coincidence — it was ported deliberately. | [verified] |
-| Time-based trigger | Their `evaluateTimeBasedTrigger` (`microCompact.ts:422`) is the one free microcompact path a plugin can have: the TTL we asked for is knowable client-side. Their other two are not — `cache_edits` needs the server-side context-management API, autocompact needs somewhere to spill. `Agent.lua:392-398` states this and it is correct. | [verified] |
-| Cleared-result stub | Never remove the block, only blank the content — a dropped `tool_result` orphans its `tool_use` and every later request fails. Their sentinel is `'[Old tool result content cleared]'` (`microCompact.ts:36`); ours is longer on purpose, because they persist cleared output and can restore it, and we cannot. `Agent.lua:366-369` quotes their string correctly. | [verified] |
+| Time-based trigger | Their `evaluateTimeBasedTrigger` (`microCompact.ts:422`) is the one free microcompact path a plugin can have: the TTL we asked for is knowable client-side. Their other two are not — `cache_edits` needs the server-side context-management API, autocompact needs somewhere to spill. The comment above `cacheIsCold` in `Agent.lua` states this and it is correct. | [verified] |
+| Cleared-result stub | Never remove the block, only blank the content — a dropped `tool_result` orphans its `tool_use` and every later request fails. Their sentinel is `'[Old tool result content cleared]'` (`microCompact.ts:36`); ours is longer on purpose, because they persist cleared output and can restore it, and we cannot. `CLEARED` in `Agent.lua` quotes their string correctly. | [verified] |
 | Truncation honesty | `forModel` names the narrower commands to re-run rather than just cutting. `find`/`grep` keep walking past `MAX_RESULTS` purely so "… N more matches" is a real count. `seq` refuses at its cap instead of returning half a sequence. | [verified] |
-| Truncated tool JSON | A tool input cut off by `max_tokens` arrives as invalid JSON; `Agent.lua:1116-1126` reports the `stop_reason` and tells the model to retry smaller, rather than dropping the call. | [verified] |
+| Truncated tool JSON | A tool input cut off by `max_tokens` arrives as invalid JSON; `runToolUse` in `Agent.lua` reports the `stop_reason` and tells the model to retry smaller, rather than dropping the call. | [verified] |
 | Subagents | `agent` (`tools/agent.lua`, `Agent.runChild`) is their `Agent` tool. By default it blocks and starts a fresh history holding only the prompt, then runs the same loop. The last assistant text comes back as the `tool_result`, falling back to the latest reply that had text (`finalizeAgentTool`, `agentToolUtils.ts:297`). Consecutive calls run together, which is their `partitionToolCalls` over a concurrency-safe tool (`toolOrchestration.ts`). The child's tool list keeps `agent` and refuses it at call time. That is their fork path's cache trick (`forkSubagent.ts`), applied to every child. `model` overrides the child's model, as theirs does. | [verified] |
 | Forks | `fork: true` is their `buildForkedMessages` (`forkSubagent.ts`). The child gets the whole conversation, the assistant turn that made the call included. Every `tool_use` in that turn is answered with one identical placeholder, so forks of a turn share a cached prefix, and the task text follows the results. The fork keeps the parent's model, which is their `model: 'inherit'`; asking for both `fork` and `model` is refused. | [verified] |
 | Background agents | `run_in_background: true` returns at once, and the report comes back as a `<task-notification>` holding `<summary>` and `<result>`, which is their `enqueueAgentNotification` (`LocalAgentTask.tsx`) without the task id, output file and usage. Mid-turn it rides as text after the next request's tool results. When the parent is idle it opens a turn of its own, as their notifications wake an idle session. | [verified] |
@@ -98,7 +98,7 @@ Not gaps. Recording them so they are not "fixed" into existence later.
   reads because a read is a primary operation and shell output is incidental.
   We take one number for both, because `cat` is not a separate tool here — it
   arrives as a `bash` line, and `cat x | grep y` has no honest classification.
-  Reasoned out at `Agent.lua:95-108`. **[unverified]** — their two constants
+  Reasoned out above `MODEL_RESULT_CHARS` in `Agent.lua`. **[unverified]** — their two constants
   were not re-read this pass.
 - **Where CLAUDE.md goes.** Theirs comes from `getUserContext` (`context.ts`):
   - It is read once per session, and only `/clear` or compaction re-reads it.
@@ -149,10 +149,7 @@ Claude Code has three layers we have one of: `snipCompact` (collapse),
 spans of history with a paragraph. Only the third is a real answer to
 non-clearable growth.
 
-This is already marked `ponytail:` at `Agent.lua:381-385`, and `culprits.md`
-measured the shape of it independently: the crash-mirror ladder pins at its floor
-once non-clearable content alone exceeds 150 KB, which is the same growth seen
-from the other end.
+This is marked `ponytail:` above `KEEP_RECENT` in `Agent.lua`.
 
 **Cost:** the session ends. Nothing degrades first — it works, then it stops.
 
@@ -163,7 +160,7 @@ from the other end.
 so a tool whose result cannot be reproduced by re-running is never cleared.
 
 `clearOldToolResults` has no such concept and clears every tool's results. Of our
-six, `run` is the one that matters: re-running code is not guaranteed to
+tools, `run` is the one that matters: re-running code is not guaranteed to
 reproduce the result, because the run had side effects on the DataModel. The stub
 tells the model to re-run, and for `run` that advice can be wrong.
 
@@ -187,7 +184,7 @@ Kept so they are not re-investigated.
 
 | Suspicion | Killed by |
 |---|---|
-| `_unparsed` / `_restored` fabricate a tool argument the model never sent | All six tools carry a `required` array, so an empty `input` is never legitimate. Both only fire on an already-malformed call, where the alternative is a session the API rejects on every later request. |
+| `_unparsed` / `_restored` fabricate a tool argument the model never sent | Every tool carries a `required` array, so an empty `input` is never legitimate. Both only fire on an already-malformed call, where the alternative is a session the API rejects on every later request. |
 | Tool results truncated without telling the model | `forModel` appends the character count and names `head -n`, `tail -n`, `sed -n`, `grep` as the way to see the rest. |
 | `find`/`grep` caps hide how much was missed | The walk continues past the cap purely to count, so "… N more matches" is a number. |
 | Thinking dropped or reordered across a tool call | Verified verbatim replay with signatures, §2. |
@@ -216,13 +213,13 @@ Applicable to a plugin — has an OAuth token, no filesystem, no MCP:
 | `GET /api/claude_cli_profile` (fallback `/api/oauth/profile`) | Account + org identity, and the `x-organization-uuid` several other endpoints want. |
 | `GET /api/oauth/claude_cli/roles` | Org membership and role. |
 | `GET /api/claude_cli/bootstrap` | One startup call: entitlements and notices. |
-| `POST /api/oauth/claude_cli/create_api_key` | Mints a durable API key from an OAuth session — would remove refresh-token rotation from Studio entirely. Note [[anthropic-device-flow-unauthorized]]. |
+| `POST /api/oauth/claude_cli/create_api_key` | Mints a durable API key from an OAuth session — would remove refresh-token rotation from Studio entirely. |
 | `GET`/`PUT /api/oauth/account/settings` | Settings that survive a plugin reinstall. |
 | `POST /api/claude_cli_feedback` | Feedback with no browser trip. |
 
 **Not gaps, recorded so they are not rediscovered:** Claude Code calls neither
-`GET /v1/models` (its roster is config-driven — so the note at `Anthropic.lua:86`
-proposing it is a divergence *from* upstream, not toward it) nor the Batches API.
+`GET /v1/models` (its roster is config-driven; this plugin's `refreshModels` in
+`Anthropic.lua` calls it anyway, a divergence *from* upstream, not toward it) nor the Batches API.
 
 **Inapplicable:** bridge/environment, CCR worker, session teleport, MCP, files,
 ultrareview quota, Bedrock/Vertex/Azure clients, update channels. And all
@@ -235,20 +232,8 @@ GrowthBook — which would be a new privacy commitment, not a feature.
 
 In the order I would take them:
 
-1. **Recalibrate `clearOldToolResults` off the model's context window.**
-   `TRIGGER_CHARS = 200000` and `URGENT_CHARS = 600000` are fixed, while
-   `MODEL_CAPS` knows `claude-opus-5` and `claude-sonnet-5` carry
-   `context = 1000000` and only `haiku-4-5` carries `200000`. So on the two
-   models actually in use, tool results are permanently destroyed — no
-   spill-to-disk, gone — at **15% of the window**, where the same number is a
-   correct 75% on Haiku. One constant, right for the model it was tuned against
-   and wrong for the rest. `contextWindow(model)` is already exported by every
-   provider (`Anthropic.lua:114`, `OpenRouter.lua:338`, …) and used only by the
-   settings panel, so the plumbing is there. Not in §4 because it is not a
-   divergence from Claude Code — theirs is calibrated the same way — but it is
-   the highest-value item on the page.
-2. **§4.2, allowlist.** A set and a condition.
-3. **§4.1, summarising compaction.** The big one, and the only one that needs a
+1. **§4.2, allowlist.** A set and a condition.
+2. **§4.1, summarising compaction.** The big one, and the only one that needs a
    design: what to summarise, with which model, and how to mark the boundary so
    a restored session does not re-summarise its own summary.
-4. **§4.3, recovery loop.** Only if it turns up in practice.
+3. **§4.3, recovery loop.** Only if it turns up in practice.

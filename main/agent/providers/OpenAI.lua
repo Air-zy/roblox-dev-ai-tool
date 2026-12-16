@@ -36,12 +36,16 @@ local RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 -- Context is this endpoint's ceiling, max_context_window, not the Platform
 -- API's 1.05M. `/model <id>` still allows another compatible id.
 --
--- ponytail: client_version is pinned to a real Codex release. Every model
--- carries a minimal_client_version, and a server that filters on it would hide
--- newer ones from an old pin. Bump it when a model Codex lists is missing here.
-local MODELS_URL = "https://chatgpt.com/backend-api/codex/models?client_version=0.159.2"
+-- ponytail: client_version is pinned to a real Codex release (rust-v0.178.0,
+-- 2026-12-15). Every model carries a minimal_client_version (gpt-6.3-astra
+-- needs 0.177.0), and a server that filters on it would hide newer ones from an
+-- old pin. Bump it when a model Codex lists is missing here; a cached roster
+-- fetched under another pin is refetched on the next load.
+local CLIENT_VERSION = "0.178.0"
+local MODELS_URL = "https://chatgpt.com/backend-api/codex/models?client_version=" .. CLIENT_VERSION
 local KEY_MODEL_CACHE = "openai_models"
 local KEY_MODEL_CACHE_AT = "openai_models_at"
+local KEY_MODEL_CACHE_VERSION = "openai_models_version"
 local MODEL_CACHE_MAX_AGE = 24 * 3600
 local plugin: any = nil  -- set via Initialize, for the roster cache
 local refreshModels: () -> (boolean, string?)
@@ -82,7 +86,8 @@ local function Initialize(authModule: any, pluginRef: any)
 		end
 	end
 	local at = plugin:GetSetting(KEY_MODEL_CACHE_AT)
-	if type(at) ~= "number" or os.time() - at > MODEL_CACHE_MAX_AGE then
+	if type(at) ~= "number" or os.time() - at > MODEL_CACHE_MAX_AGE
+		or plugin:GetSetting(KEY_MODEL_CACHE_VERSION) ~= CLIENT_VERSION then
 		task.spawn(refreshModels)
 	end
 end
@@ -109,6 +114,10 @@ local function rosterRows(models: { any }): { any }
 				hint = if context then contextHint(context) else nil,
 				context = context,
 				priority = tonumber(m.priority) or 1e9,  -- not math.huge: rows are JSON-cached
+				-- Codex sends `true && !use_responses_lite` (core/src/client.rs), so
+				-- only a model that says it is not Responses-lite gets parallel calls:
+				-- gpt-5.5 at 0.178.0, and none of the gpt-6.x or 5.6 ones.
+				parallel = m.use_responses_lite == false,
 			}
 		end
 	end
@@ -156,6 +165,7 @@ function refreshModels(): (boolean, string?)
 		pcall(function()
 			plugin:SetSetting(KEY_MODEL_CACHE, HttpService:JSONEncode(rows))
 			plugin:SetSetting(KEY_MODEL_CACHE_AT, os.time())
+			plugin:SetSetting(KEY_MODEL_CACHE_VERSION, CLIENT_VERSION)
 		end)
 	end
 	return true
@@ -175,6 +185,16 @@ function OpenAI.contextWindow(model: string): number?
 		if entry.id == model then return entry.context end
 	end
 	return nil
+end
+
+-- The roster's word on parallel calls (see rosterRows). A model it does not list,
+-- a /model id or the offline fallback, gets false: so does every current one.
+local function parallelToolCalls(model: string): boolean
+	-- `any`: the fallback rows above carry no `parallel` field, fetched ones do.
+	for _, entry in ipairs(OpenAI.MODELS :: { any }) do
+		if entry.id == model then return entry.parallel == true end
+	end
+	return false
 end
 
 local function supportsReasoning(model: string): boolean
@@ -602,15 +622,22 @@ local function streamMessage(args: {
 	end
 
 	local model = args.model or OpenAI.DEFAULT_MODEL
+	local input = toResponseInput(args.messages, model)
+	-- The system prompt leads `input` as one developer message rather than riding
+	-- in `instructions`, which Codex stopped sending in #51156 (2026-10-05): its
+	-- core/src/client.rs prepends the base instructions as exactly this item.
+	if args.system and args.system ~= "" then
+		table.insert(input, 1, { type = "message", role = "developer",
+			content = { { type = "input_text", text = args.system } } })
+	end
 	local bodyTable: { [string]: any } = {
 		model = model,
 		stream = true,
 		store = false,
 		include = { "reasoning.encrypted_content" },
-		input = toResponseInput(args.messages, model),
-		parallel_tool_calls = true,
+		input = input,
+		parallel_tool_calls = parallelToolCalls(model),
 	}
-	if args.system and args.system ~= "" then bodyTable.instructions = args.system end
 	-- Codex sends the session id as both (prompt_cache_key in core/src/client.rs,
 	-- the session-id header in codex-api). Without a key, the cache is routed on
 	-- the prompt's first tokens alone, which every session of this plugin shares.
@@ -1055,13 +1082,18 @@ local function selfTest(): (boolean, string?)
 		return false, "OpenAI provider is not pinned to the subscription-backed Codex endpoint"
 	end
 	local rows = rosterRows({
-		{ slug = "gpt-b", display_name = "B", visibility = "list", priority = 2, max_context_window = 872000 },
+		{ slug = "gpt-b", display_name = "B", visibility = "list", priority = 2, max_context_window = 872000,
+			use_responses_lite = false },
 		{ slug = "gpt-hidden", display_name = "H", visibility = "hide", priority = 0 },
-		{ slug = "gpt-a", display_name = "GPT-6.1-Sol", visibility = "list", priority = 1, context_window = 272000 },
+		{ slug = "gpt-a", display_name = "GPT-6.1-Sol", visibility = "list", priority = 1, context_window = 272000,
+			use_responses_lite = true },
 	})
 	if #rows ~= 2 or rows[1].id ~= "gpt-a" or rows[2].id ~= "gpt-b"
 		or rows[1].context ~= 272000 or rows[2].context ~= 872000 then
 		return false, "Codex roster was not filtered to picker models in priority order"
+	end
+	if rows[1].parallel ~= false or rows[2].parallel ~= true then
+		return false, "parallel_tool_calls did not follow use_responses_lite the way Codex's does"
 	end
 	if rows[1].name ~= "6.1 Sol" or rows[1].label ~= "GPT-6.1-Sol" then
 		return false, "the GPT prefix was not trimmed from the chip name, or was trimmed from the label"

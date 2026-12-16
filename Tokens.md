@@ -214,8 +214,9 @@ on the rare truncation beats paying them every turn forever.
 `"edited /X (2 changes, -3/+5 lines)"`. Neither echoes the source back.
 
 What this saves is the *second* copy. The first is already in the history, as
-the `tool_use` **input** on the assistant side of the pair — uncapped,
-uncounted and never cleared. See gap 1, the largest hole in this file.
+the `tool_use` **input** on the assistant side of the pair — uncapped and
+never cleared, deliberately, since it is the record of what changed. It is
+counted (`inputChars`), so the thresholds see it.
 
 **`grep` groups by script** (end of `HANDLERS.grep`). DataModel paths are deep —
 `/ServerScriptService/Modules/Combat/DamageHandler` is 45 characters — and the
@@ -299,10 +300,12 @@ that exact position is `if (tokensSaved === 0) return null` — there is no savi
 floor upstream. The `20000` an earlier binary reading attached to it is
 `GrepTool.maxResultSizeChars`, a cap on one tool's output.)*
 
-`URGENT_CHARS` (600 000, ~150 000 tokens) is **ours**, and covers the case they
-never face: with no summarising compaction and no disk, a history this close to
-the window has to shrink even at full price. `MIN_SAVING_CHARS` applies there
-and only there.
+The urgent line, `urgentChars()`, is the model's context window minus
+`URGENT_BUFFER_TOKENS` (13 000, their `AUTOCOMPACT_BUFFER_TOKENS`), and nil when
+the provider cannot name a window. Clearing there is **ours**, and covers the
+case they never face: with no summarising compaction and no disk, a history this
+close to the window has to shrink even at full price. `MIN_SAVING_CHARS` applies
+there and only there.
 
 **Three rules the pass must not break**, each the difference between saving
 tokens and killing the session:
@@ -361,61 +364,10 @@ cache look like a broken counter.
 Marked `ponytail:` in the source, per this repo's convention. Ordered by how
 much they cost.
 
-**1. `tool_use` inputs are unbounded and invisible.** `write` and `multiedit`
-carry their payload in the **input**, not the result, and those blocks go into
-`conversation` verbatim (`Agent.lua`, `block.raw`). `historyChars` counts only
-`block.text` and `block.content` **strings**, so a `tool_use` scores **zero** —
-`forModel`/`capTurn` cap results, and `clearOldToolResults` clears results.
-A `write` the size of this repo's `Shell.lua` is 78 001 characters (~19 500
-tokens) that stay for the session and that no threshold here can see, including
-`URGENT_CHARS`.
-
-**This got worse, deliberately, and the trade was made with the cost known.**
-`max_tokens` used to scale with effort — 8 192 at Low, 32 768 at High — which
-meant it was also the accidental ceiling on how large a single `write` input
-could be, since thinking and the tool call share it. That ceiling is now the
-model's real one: 128 000 on Opus 5 and Sonnet 5. The bound was accidental and
-was costing truncated files mid-`write`, so removing it was right; but nothing
-replaced it, and the largest unmeasured thing in the history just got roughly 4×
-more headroom. One `write` at the new ceiling is ~120 000 tokens that
-`historyChars` scores as zero.
-
-That makes the measurement fix below stop being tidy-up. `URGENT_CHARS` is the
-only backstop, it is blinded by this, and the thing it is blind to is now able to
-be four times bigger.
-
-**Do not "fix" this by clearing those inputs.** Upstream goes the other way, and
-deliberately. Its only tool-use clearing is server-side
-(`apiMicrocompact.ts`, ant-only plus `USE_API_CLEAR_TOOL_USES`), and there the
-edit/write group appears as `exclude_tools: TOOLS_CLEARABLE_USES` — a
-**protect** list. The constant's name reads like a target list and is not one:
-`FileEdit`, `FileWrite` and `NotebookEdit` are the tools whose uses that
-strategy refuses to clear, because those inputs are the record of what was
-changed. The sibling strategy clears results and adds
-`clear_tool_inputs: TOOLS_CLEARABLE_RESULTS` — the read and search tools, whose
-inputs are a path or a pattern and cost nothing. Client-side, upstream clears no
-tool-use inputs at all.
-
-So the real difference is not selective clearing. It is that upstream bounds
-total context with **autocompact** — summarising the whole history, tool_use
-inputs included — and this plugin has no summarisation of any kind. That is the
-structural gap; clearing write inputs is not the shortcut to it.
-
-What is worth fixing on its own merits is the **measurement**: `URGENT_CHARS` is
-the only backstop here, and it cannot see the largest thing in the history.
-Counting `tool_use` inputs in `historyChars` makes that threshold measure what
-it guards, reclaims nothing by itself, and changes no clearing behaviour.
-
-**2. Nothing bounds a long uninterrupted sweep.** §7's no-cap argument leaned
-partly on clearing keeping history bounded. Since §6, an active tool loop is
-precisely the case that never goes 60 minutes between requests, so it never
-clears — and `URGENT_CHARS`, the intended backstop, is blinded by gap 1. Fixing
-gap 1 restores it.
-
 | gap | where |
 |---|---|
 | Clearing touches tool results only, so a session growing on assistant text, or one with ≤5 results, is unbounded | `Agent.lua`, above `KEEP_RECENT` |
-| A session held under 60 min between turns does not clear until `URGENT_CHARS`, where the rewrite is paid at full price | same |
+| A session held under 60 min between turns does not clear until the urgent line, where the rewrite is paid at full price | same |
 | Cleared output is unrecoverable; a plugin has nowhere to spill | same |
 | `capTurn` can compute a negative share once truncation markers overshoot enough budget, and `string.sub(s, 1, negative)` slices from the **end** — latent, needs an implausible number of parallel calls in one turn | `Agent.lua`, `capTurn` |
 | `tree` and `du` are bounded only by the per-result cap | `Agent.lua`, above `MODEL_RESULT_CHARS` |
@@ -462,14 +414,6 @@ each attempt costs a turn. Filtering it out is not a clean win: the error —
 capability exists, and `isSeparateTool` asks the registry, so `bash` would still
 claim *"run is a separate tool"* for a tool no longer offered.
 
-**Two comments describe behaviour the code lacks.** `tools/bash.lua` says its
-description *"carries the MAPPING … that this filesystem is a DataModel"* — the
-description is *"rely on this using bash commands to explore the file system"*
-and says no such thing. And `Terminal:run` justifies having no timeout with
-*"The tool description tells Claude to bound its loops"* — `tools/run.lua`
-states the hazard but never gives the instruction. The second is worth ~10
-tokens to fix regardless, since the failure mode is Studio freezing.
-
 **`write` and `bash`'s `>` are one operation behind two doors.**
 `applyRedirect` calls the same `Terminal:write` the `write` tool calls, and
 nothing tells the model which to prefer. `edit.lua` knows the answer — shell
@@ -485,8 +429,7 @@ arrives as invalid JSON and poisons the history.
 
 ## Checks
 
-`Agent.selfTest()` and `Shell.selfTest()`, wired into `main.lua` beside the
-Markdown, Terminal and Props self-tests.
+`Agent.selfTest()` and `Shell.selfTest()`, run by `/selftest` with the rest.
 
 Agent covers the truncation shape, the UTF-8 boundary, the line-boundary cut,
 and `capTurn` in both directions — a normal sweep must come back
@@ -497,7 +440,7 @@ idempotent, small history left alone.
 
 All three sides of the cache gate are covered, because each fails silently — an
 oversized history on a **cold** cache must clear, the same history **warm** must
-not, and a warm history past `URGENT_CHARS` must clear anyway. The warm fixture
+not, and a warm history past the urgent line must clear anyway. The warm fixture
 is sized so the old saving floor would have let it through, which is what makes
 it a test of the gate rather than of the floor. The tests drive `lastRequestAt`
 directly and restore it.
@@ -507,6 +450,6 @@ and `grep` emitting one header per script while `-c` and `-l` still read the
 ungrouped form.
 
 Fixture sizes derive from `MODEL_RESULT_CHARS`, `MAX_LIST`, `TRIGGER_CHARS` and
-`URGENT_CHARS` rather than being written as literals, so moving a threshold
+`urgentChars()` rather than being written as literals, so moving a threshold
 cannot silently stop the tests exercising anything — and here that matters
 twice, since the warm fixture has to stay *between* two of them.

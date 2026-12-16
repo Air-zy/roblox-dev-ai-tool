@@ -9,7 +9,8 @@
 --
 -- That identity string is a billing artefact, not a description of this
 -- program. It tells the model it is the CLI, which ships a Bash tool over a
--- real filesystem, so Settings.system() has to say there is no disk here.
+-- real filesystem; the bash tool's own description ("live in-memory vfs") is
+-- what says otherwise here.
 --
 -- Public API:
 --   Initialize(auth, plugin)
@@ -461,14 +462,11 @@ local function streamMessage(args: {
 	-- and static, the whole thing is paid once an hour. The conversation
 	-- breakpoint below is 1h for the same reason.
 	--
-	-- That 2x may never actually be charged, and the breakpoint stays anyway.
-	-- There is a MINIMUM cacheable prefix and it varies by model, 512 tokens on
-	-- opus-5, 1024 on sonnet-5, 4096 on haiku-4-5, under which nothing is
-	-- written and nothing is billed. Identity plus the one-line default system
-	-- prompt plus seven short tool descriptions is plausibly under all three, so
-	-- on a cold turn expect cache_creation_input_tokens = 0 rather than a write.
-	-- Costing nothing is exactly why it stays: the moment a user writes a longer
-	-- system prompt the prefix crosses the line and this starts paying.
+	-- Below a model's MINIMUM cacheable prefix (it varies by model; see the
+	-- prompt-caching docs) nothing is written and nothing is billed, so on a
+	-- short enough prefix expect cache_creation_input_tokens = 0 rather than a
+	-- write. The breakpoint stays either way: it costs nothing until the prefix
+	-- crosses that line, and then it starts paying.
 	--
 	-- No beta header is needed for `ttl`, it is GA, not gated.
 	(systemBlocks[#systemBlocks] :: any).cache_control = { type = "ephemeral", ttl = "1h" }

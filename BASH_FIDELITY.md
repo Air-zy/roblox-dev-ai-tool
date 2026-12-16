@@ -92,7 +92,7 @@ table is pinned by a test — see **Verification**.
 Two remain, and they are the same root cause.
 
 The list was longer. A 20-area conformance pass run **first-hand through the
-`bash` tool inside Studio** (`bashShellAudit.md`) found ten more that a CLI
+`bash` tool inside Studio** found ten more that a CLI
 harness could not see; all ten are closed and in the ledger below.
 
 One of its findings does not survive checking, and is recorded here so it is not
@@ -137,7 +137,7 @@ correct exactly at the handler boundary. Marked `ponytail:` in
 `ShellRuntime.simple`.
 
 **Upgrade path**, for both: handlers write chunks to a sink instead of returning
-a pair. The runtime side already models it; only the 42 handlers and `fail()`
+a pair. The runtime side already models it; only the handlers and `fail()`
 have to move.
 
 ### 3.2 `wc -l` counts editor lines, not newline characters
@@ -343,11 +343,11 @@ dropped and how to see it.
 
 | Cap | Value | Where | On overflow |
 |---|---|---|---|
-| `MAX_CAT_LINES` | 1000 lines | `Terminal.lua:114` | `… TRUNCATED: 1000 of 3182 lines shown. Page the rest with `sed -n '1001,2000p' /Path`` — the exact next command, pre-computed |
-| `MAX_RESULTS` | 100 hits | `Terminal.lua:108` | `… N more matches (narrow the path or the pattern)` — **the walk continues past the cap** so N is a real number, not a shrug |
-| `MAX_LIST` | 100 rows | `Shell.lua:68` | `… N more from "Workspace" on (narrow it: `ls /A*`, or `ls \| grep <name>`)` — names the *first casualty*, so "Workspace is missing" is visible rather than "the boring tail" |
-| `MAX_SEQ` | 1000 values | `Shell.lua:1023` | refuses outright |
-| `MAX_TREE` | 1000 rows | `Terminal.lua:116` | `… N more entries (narrow it with `tree -L <depth>` or a subdirectory)`. Depth is unlimited by default, as GNU has it; this replaced a silent depth-2 cut that rendered populated directories as empty |
+| `MAX_CAT_LINES` | 1000 lines | `Terminal.lua` | `… TRUNCATED: 1000 of 3182 lines shown. Page the rest with `sed -n '1001,2000p' /Path`` — the exact next command, pre-computed |
+| `MAX_RESULTS` | 100 hits | `Terminal.lua` | `… N more matches (narrow the path or the pattern)` — **the walk continues past the cap** so N is a real number, not a shrug |
+| `MAX_LIST` | 100 rows | `Shell.lua` | `… N more from "Workspace" on (narrow it: `ls /A*`, or `ls \| grep <name>`)` — names the *first casualty*, so "Workspace is missing" is visible rather than "the boring tail" |
+| `MAX_SEQ` | 1000 values | `Shell.lua` | refuses outright |
+| `MAX_TREE` | 1000 rows | `Terminal.lua` | `… N more entries (narrow it with `tree -L <depth>` or a subdirectory)`. Depth is unlimited by default, as GNU has it; this replaced a silent depth-2 cut that rendered populated directories as empty |
 
 Then two more on the wire, in `agent/Agent.lua`:
 
@@ -412,7 +412,7 @@ instance, and records the paths it actually read so `-L` does not re-walk.
 - `instancePath` appends and reverses once — O(depth), not O(depth²).
 
 **Remaining cost at 10k:** one `FindScriptDocument` engine call per script, per
-grep. Marked `ponytail:` in `Fs.lua:63`. Stateless by design — a cached open-set
+grep. Marked `ponytail:` in `Fs.lua`. Stateless by design — a cached open-set
 can drift, and stale text is the exact failure the branch exists to remove. The
 upgrade path is named in the comment: `TextDocumentDidOpen`/`DidClose`
 maintaining a set.

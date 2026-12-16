@@ -5,6 +5,11 @@
 -- omitted onToolUseStart, which used to gate tool-input parsing, so every
 -- follow-up turn sent `input: []` and Anthropic rejected it. One function means
 -- one code path to keep correct.
+--
+-- Claude Code citations in this file (src/... paths, upstream constant names)
+-- are from the v2.1.88 source leak of 2026-03-31, the last readable source:
+-- npm has shipped a native binary since 2.1.113. Current behaviour is in the
+-- changelog and docs that CLAUDE.md lists, and differs in places.
 
 local ui = script.Parent.Parent:WaitForChild("ui")
 
@@ -914,7 +919,8 @@ local function clearOldToolResults(messages: { any }): number
 end
 
 -- Token budget
--- Claude Code's src/query/tokenBudget.ts, ported. A model that stops at 40% of a
+-- Claude Code's src/query/tokenBudget.ts as of v2.1.88, ported; no official
+-- source describes this mechanism since. A model that stops at 40% of a
 -- task it had room to finish is the failure this catches: when a turn ends
 -- naturally under the target, the stop is not accepted — the model is told how
 -- much it has left and asked to carry on.

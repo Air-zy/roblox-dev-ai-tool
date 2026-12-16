@@ -150,10 +150,10 @@ restriction actually bought was that every change stayed in the transcript,
 which is not worth the owner of a place having less reach over it than the agent
 working on it. Explorer already hands you a Delete key with no transcript at all.
 
-run takes code, or a path to a script holding it. The path form exists so a
-probe can be written once and iterated with edit instead of resent whole; the
-source is inlined where code would go, so the file's own print is captured and
-its error lines are its own. What it costs is `script`, which points at the
+run takes a path to a script, never inline code, so a probe is written once
+and iterated with edit instead of resent whole. The source is inlined into a
+generated runner, so the file's own print is captured and its error lines are
+its own. What it costs is `script`, which points at the
 generated runner and not at the file — for running a real module in place,
 `reload(m)` inside a chunk is still the answer. Scratch scripts belong in
 /ServerStorage/tmp, which nothing creates for you. A chunk may return several
@@ -459,17 +459,21 @@ main/
     Regex.lua     BRE/ERE engine
     Sed.lua       sed engine
     Awk.lua       awk language
+    Diff.lua      line alignment and hunk grouping
+  git/
+    Git.lua       object ids, path mapping, index (requests live in Shell)
   ui/
     Theme.lua     palette, fonts, the make helper
     Markdown.lua  markdown to renderable blocks
     Console.lua   output, streaming reply, tool calls
+    SourceDiff.lua a tool call's source changes, as text
+    Find.lua      search the open conversation
     Settings.lua  prefs, panel, usage bars
     Sessions.lua  session list, save/load/restore
+  vendor/         Luau's parser, ported; the syntax check on write
 ```
 
-Requires inside a folder are just script.Parent:WaitForChild. Only five files
-reach across folders, which is the point: a sixth means the grouping is wrong.
-Terminal knows how to do things to the DataModel and Shell knows how to read a
+Requires inside a folder are just script.Parent:WaitForChild. Terminal knows how to do things to the DataModel and Shell knows how to read a
 line and pick which one, so a new command is one entry in Shell and new syntax
 touches nothing else.
 
