@@ -37,7 +37,7 @@ local KEY_RUN    = "cc_allow_run"
 local KEY_SEARCH = "cc_web_search"
 local KEY_TOOLS  = "cc_tools_off"
 
-local DEFAULT_SYSTEM = "we are in edit mode roblox studio, do not do anything from scratch"
+local DEFAULT_SYSTEM = "we are in edit mode roblox studio"
 Settings.DEFAULT_SYSTEM = DEFAULT_SYSTEM
 
 -- Effort is one string on the wire and nothing else. It used to carry a
@@ -64,9 +64,9 @@ local state = {
 	model = "",
 	effort = 3,  -- High, the default on most models
 	system = DEFAULT_SYSTEM,
-	-- Off by default and deliberately not remembered as "on" by accident:
-	-- `run` executes arbitrary Luau at plugin permission level.
-	allowRun = false,
+	-- On by default. `run` executes arbitrary Luau at plugin permission level,
+	-- so switching it off is stored as an explicit false and stays off.
+	allowRun = true,
 	-- Max searches per request; 0 disables the tool. Billed per search on top
 	-- of tokens, so this is opt-in with an explicit ceiling rather than a
 	-- boolean that could run away on a single question.
@@ -75,7 +75,8 @@ local state = {
 	-- than the full set so a tool added later is on by default: an allowlist would
 	-- silently withhold every new tool from anyone with an existing install, and
 	-- the failure would look like the tool not working rather than a stale setting.
-	toolsOff = {} :: { [string]: boolean },
+	-- `agent` is the one default exception; a saved list replaces this whole set.
+	toolsOff = { agent = true } :: { [string]: boolean },
 }
 
 -- One slot per provider. Bare `cc_model` was the slot when there was only one.
@@ -109,7 +110,7 @@ function Settings.Initialize(p: Plugin)
 	-- exists, or at the wrong one; validate rather than trust it.
 	if type(effort) == "number" and EFFORT_LEVELS[effort] then state.effort = effort end
 	if type(system) == "string" then state.system = system end
-	state.allowRun = p:GetSetting(KEY_RUN) == true
+	state.allowRun = p:GetSetting(KEY_RUN) ~= false
 	local searches = p:GetSetting(KEY_SEARCH)
 	if type(searches) == "number" and searches >= 0 then state.webSearch = searches end
 	-- Persisted as an array because a settings value round-trips through JSON,
@@ -118,9 +119,12 @@ function Settings.Initialize(p: Plugin)
 	-- wants.
 	-- Cast, so this call site does not widen GetSetting's inferred return for
 	-- every other one: without it the analyzer folds `{unknown}` into the type and
-	-- the unrelated `== true` read above starts failing to typecheck.
+	-- the unrelated `~= false` read above starts failing to typecheck.
 	local off = p:GetSetting(KEY_TOOLS) :: any
 	if type(off) == "table" then
+		-- Replaces the default rather than adding to it, or `agent` switched on
+		-- would come back off on the next launch.
+		state.toolsOff = {}
 		for _, name in ipairs(off) do
 			if type(name) == "string" then state.toolsOff[name] = true end
 		end
@@ -160,7 +164,7 @@ function Settings.webSearchMaxUses(): number
 	return state.webSearch
 end
 
--- Default ON. See state.toolsOff for why the store holds the exceptions.
+-- Default ON, except `agent`. See state.toolsOff for why the store holds the exceptions.
 function Settings.toolEnabled(name: string): boolean
 	return not state.toolsOff[name]
 end

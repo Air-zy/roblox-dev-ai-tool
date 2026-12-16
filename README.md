@@ -45,7 +45,7 @@ rojo build default.project.json --output RobloxCodeAgent.rbxmx
 
 Move the `.rbxmx` to **Plugins > Plugins Folder**, restart Studio, and enable
 **Allow HTTP Requests**. `/provider` picks a provider, `/login` connects,
-`/help` lists commands. Enable Luau probes in `/settings`.
+`/help` lists commands. Subagents are off until enabled in `/settings`.
 
 ## Documentation
 

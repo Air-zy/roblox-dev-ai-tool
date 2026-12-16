@@ -1251,7 +1251,7 @@ local Shell = require(script.Parent:WaitForChild("Shell"))
 -- REQUIRED ON FIRST USE, not at the top. Loading Exec calls GetService for
 -- ServerStorage and LogService, and loading Catalog calls it for InsertService
 -- and MarketplaceService — four services a session that never executes a script
--- or loads a model has no reason to touch, and `run` is off by default. The
+-- or loads a model has no reason to touch. The
 -- WaitForChild stays up here so the deferred require is a plain lookup and
 -- cannot yield inside a tool call.
 local studioFolder = script.Parent.Parent:WaitForChild("studio")

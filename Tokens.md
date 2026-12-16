@@ -407,8 +407,8 @@ a live request to learn whether OAuth accepts the beta.
 
 Judgement calls, not oversights.
 
-**`run` is offered even while disabled.** `Settings.allowRun` defaults false and
-the guard is in `Terminal:run`, but `buildTools()` offers the tool every turn, so
+**`run` is offered even while disabled.** `Settings.allowRun` can be switched off,
+and the guard is in `Terminal:run`, but `buildTools()` offers the tool every turn, so
 each attempt costs a turn. Filtering it out is not a clean win: the error —
 *"enable it in Settings > Run code"* — is the only thing that tells the user the
 capability exists, and `isSeparateTool` asks the registry, so `bash` would still

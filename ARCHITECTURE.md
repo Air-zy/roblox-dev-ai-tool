@@ -131,8 +131,8 @@ an interpreter inside Studio, not an OS process or a complete GNU Bash port.
 edit and multiedit swap unique substrings, write replaces a whole .Source
 (creating the script if it is missing), run executes Luau, reload uncaches a
 module so the next require reads it again, and catalog searches and loads free
-models. run is off by default since it runs at plugin permission
-level with no timeout.
+models. run is on by default, though it runs at plugin permission
+level with no timeout; Settings switches it off.
 
 `/sh <command>` runs that same shell yourself, through the same Terminal the
 agent holds, so `cd` in one moves the other. Bare `/sh` stays there: every line
@@ -181,7 +181,8 @@ that, but it gates on ownership and the setting that lifts the gate is off
 limits to plugins. Every load reports how many scripts came with it, so look
 before you run.
 
-agent hands a task to a subagent. That is the same tool loop over a fresh
+agent hands a task to a subagent, and is off until switched on in Settings.
+That is the same tool loop over a fresh
 history holding only the prompt, with the parent's system prompt and tool list,
 and the parent's model unless `model` names another. It returns only its final
 message. Its searching and reading never enter the conversation that asked for

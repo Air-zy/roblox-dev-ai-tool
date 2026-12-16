@@ -457,8 +457,8 @@ function Exec.selfTest(probeTerm: any): (boolean, string?)
 		return false, "PROLOGUE_LINES no longer matches #PROLOGUE"
 	end
 
-	-- Everything past here needs code execution, which is off by default and is
-	-- deliberately NOT enabled to run it: that switch exists because `run`
+	-- Everything past here needs code execution, which the user can switch off
+	-- and which is deliberately NOT enabled to run it: that switch exists because `run`
 	-- executes arbitrary Luau at plugin permission level, and a self-test that
 	-- flips it on is a hole in the one guard the user actually opted into. So
 	-- these are skipped when it is off rather than forced.

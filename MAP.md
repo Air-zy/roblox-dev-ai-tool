@@ -101,7 +101,7 @@ main.lua                        window, toolbar, popups, usage panel
 | write / multiedit | `Terminal:write` / `Terminal:multiedit` |
 | the syntax check on a write | `Fs.lua` `Fs.syntaxErrors`, appended by `Terminal.lua` `withSyntax`. Never rejects a write, only annotates one |
 | Luau is executed | `studio/Exec.lua` `Exec.run`; `PROLOGUE`, every entry one physical line |
-| the run guard (off by default) | `studio/Exec.lua` `setRunGuard`, backed by `Settings.allowRun`, held in `Terminal` until Exec loads |
+| the run guard (on by default) | `studio/Exec.lua` `setRunGuard`, backed by `Settings.allowRun`, held in `Terminal` until Exec loads |
 | free models | `studio/Catalog.lua` `search`, `load` |
 | regex compiled / matched | `text/Regex.lua` `compile`, `Program:find` |
 | sed parsed / applied | `text/Sed.lua` `parseSedCommand`, `substitute` |
