@@ -96,6 +96,8 @@ local CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for 
 -- and every turn if the list endpoint ever refuses the token.
 local MODEL_CAPS: { [string]: { thinking: string, effort: boolean, maxOutput: number,
 	context: number } } = {
+	["claude-opus-5-6"]           = { thinking = "adaptive", effort = true,  maxOutput = 128000, context = 1000000 },
+	["claude-sonnet-5-6"]         = { thinking = "adaptive", effort = true,  maxOutput = 128000, context = 1000000 },
 	["claude-opus-5-5"]           = { thinking = "adaptive", effort = true,  maxOutput = 128000, context = 1000000 },
 	["claude-fable-5-2"]          = { thinking = "adaptive", effort = true,  maxOutput = 128000, context = 1000000 },
 	["claude-fable-5-1"]          = { thinking = "adaptive", effort = true,  maxOutput = 128000, context = 1000000 },
@@ -159,13 +161,13 @@ end
 -- Kept apart from MODELS, which adopt() clears in place, because adopt() puts
 -- back any of these the fetched roster leaves out.
 local BUILTIN_MODELS = {
-	{ id = "claude-opus-5-5",  label = "Claude Opus 5.5 (recommended)", name = "Opus 5.5",  hint = "recommended" },
+	{ id = "claude-opus-5-6",  label = "Claude Opus 5.6 (recommended)", name = "Opus 5.6",  hint = "recommended" },
 	{ id = "claude-fable-5-2", label = "Claude Fable 5.2 (most capable)", name = "Fable 5.2", hint = "most capable" },
-	{ id = "claude-sonnet-5-5", label = "Claude Sonnet 5.5 (balanced)", name = "Sonnet 5.5", hint = "balanced" },
+	{ id = "claude-sonnet-5-6", label = "Claude Sonnet 5.6 (balanced)", name = "Sonnet 5.6", hint = "balanced" },
 	{ id = "claude-haiku-5-5", label = "Claude Haiku 5.5 (fastest)",    name = "Haiku 5.5", hint = "fastest" },
 }
 local MODELS = table.clone(BUILTIN_MODELS)
-local DEFAULT_MODEL = "claude-opus-5-5"
+local DEFAULT_MODEL = "claude-opus-5-6"
 
 -- Whether `/model <arg>` should accept an id the list above has never heard of,
 -- so a model released after this build can still be reached by name. The check
