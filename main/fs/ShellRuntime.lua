@@ -527,6 +527,10 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 				local fd = tonumber(from) or 1
 				descriptors[fd] = to == "-" and { kind = "null" } or descriptors[tonumber(to)]
 				if not descriptors[fd] then return errorResult("unsupported file descriptor " .. to) end
+			elseif op:find("<<<", 1, true) then
+				local body = table.concat(expand(redir.word.raw, "assignment"))
+				if context.fatal then return fatal() end
+				stream = { text = body .. "\n", at = 1, connected = true, preserveNewline = true }
 			else
 				local targets = redir.body ~= nil and { Syntax.literal(redir.word.raw) } or expand(redir.word.raw)
 				if context.fatal then return fatal() end

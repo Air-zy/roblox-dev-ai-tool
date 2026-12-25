@@ -485,6 +485,19 @@ function Regression.run(Terminal, Shell)
 		contains("[[ -r hay.luau ]]", "no permissions")
 		check("grep -H alpha hay.luau", root .. "/hay\n  alpha one")
 
+		-- An empty last line is a line, in a file as in a pipe. find -exec writes what
+		-- the command wrote, with nothing between.
+		term:shell("mkdir lines; cd lines; printf 'a\\n\\n' > one.txt; printf 'b\\n' > two.txt")
+		check("sort one.txt > out.txt; wc -l < out.txt", "2")
+		check("sed -i s/a/c/ one.txt 2>/dev/null; cat -E one.txt", "c$\n$\n")
+		check("sed -i d two.txt 2>/dev/null; wc -c < two.txt", "0")
+		term:shell("printf 'b\\n' > two.txt; rm out.txt")
+		check("find . -name two.txt -exec cat {} {} \\; | cat -E", "b$\nb$")
+		check("find . -name '*.txt' -exec cat {} \\; | wc -l", "3")
+		check("find . -name '*.txt' -exec grep b {} \\;", "b")
+		check("sort two.txt -o two.txt 2>/dev/null", "")
+		term:shell("cd ..; rm -r lines")
+
 		-- A prefix assignment in front of a special builtin persists; in front of
 		-- an ordinary command it is restored.
 		check("C=outer; C=temp export C=operand; echo $C", "operand")

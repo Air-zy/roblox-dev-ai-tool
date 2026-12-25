@@ -1352,7 +1352,8 @@ local function catRender(text: string, flags: { [string]: boolean }): string
 	local out: { string } = {}
 	local numbered = 0
 	local blankRun = 0
-	for _, line in ipairs(lines) do
+	local ended = text:sub(-1) == "\n"
+	for index, line in ipairs(lines) do
 		-- -s squeezes runs of blank lines down to one.
 		if line == "" then
 			blankRun += 1
@@ -1373,7 +1374,7 @@ local function catRender(text: string, flags: { [string]: boolean }): string
 				return "^" .. string.char(c:byte() + 64)
 			end)
 		end
-		if flags["-E"] or flags["-A"] then
+		if (flags["-E"] or flags["-A"]) and (ended or index < #lines) then
 			body ..= "$"
 		end
 		-- -b numbers only non-blank lines and wins over -n, as it does in cat.
@@ -1390,7 +1391,7 @@ local function catRender(text: string, flags: { [string]: boolean }): string
 		end
 		out[#out + 1] = body
 	end
-	return table.concat(out, "\n")
+	return table.concat(out, "\n") .. (ended and "\n" or "")
 end
 
 -- A glob for a command that takes exactly ONE path.
@@ -1468,9 +1469,7 @@ HANDLERS.cat = function(self, argv, stdin)
 		elseif plain then
 			parts[#parts + 1] = s
 		else
-			-- catRender works line-wise and drops the trailing newline, so one goes
-			-- back on or the next file starts on the last line of this one.
-			parts[#parts + 1] = catRender(s, flags) .. "\n"
+			parts[#parts + 1] = catRender(s, flags)
 		end
 	end
 	if #notes > 0 then
@@ -1590,6 +1589,12 @@ local function inputs(self: any, operands: { string }, stdin: string?): ({ TextI
 	return out, nil
 end
 
+-- Lines as output, each with its newline. Joined without the last one, an empty
+-- last line could not be told from none at all, and was dropped.
+local function endLines(lines: { string }): string
+	return #lines == 0 and "" or table.concat(lines, "\n") .. "\n"
+end
+
 -- Join per-file results with the `==> path <==` header bash prints whenever
 -- there is more than one file, and never for a single file or a stream, where
 -- it would be noise. -v forces it on, -q forces it off.
@@ -1600,12 +1605,12 @@ local function joinFiles(parts: { { path: string?, body: string } },
 		for _, part in ipairs(parts) do
 			out[#out + 1] = part.body
 		end
-		return table.concat(out, "\n")
+		return table.concat(out)
 	end
 	for _, part in ipairs(parts) do
 		out[#out + 1] = string.format("==> %s <==\n%s", part.path or "standard input", part.body)
 	end
-	return table.concat(out, "\n\n")
+	return table.concat(out, "\n")
 end
 
 -- head/tail's -n carries a sign in bash: `head -n -5` is "all but the last 5",
@@ -1680,7 +1685,7 @@ local function headTail(self: any, cmd: string, argv: { string }, stdin: string?
 				from = sign == "+" and count or math.max(1, #all - count + 1)
 				to = #all
 			end
-			body = (from > to or to < 1) and "" or table.concat(all, "\n", math.max(1, from), to)
+			body = endLines(table.move(all, math.max(1, from), to, 1, {}))
 		end
 		parts[#parts + 1] = { path = file.path, body = body }
 	end
@@ -1916,6 +1921,28 @@ local FIND_UNSUPPORTED: { [string]: string } = {
 	["-atime"] = "matches access time, and nothing here records a read",
 	["-amin"] = "matches access time, and nothing here records a read",
 }
+
+-- What a handler returned, as the bytes its command writes, and whether those are
+-- its own. The rest answer in lines, and may leave the last one unended.
+local function written(argv: { string }, out: string): (string, boolean)
+	local raw = argv[1] == "cat" or argv[1] == "tr"
+	if argv[1] == "head" or argv[1] == "tail" then
+		local _, values = parse(argv)
+		raw = values["-c"] ~= nil
+	end
+	if argv[1] == "echo" then
+		local newline = true
+		for at = 2, #argv do
+			local flags = argv[at]:match("^%-([neE]+)$")
+			if not flags then break end
+			if flags:find("n", 1, true) then newline = false end
+		end
+		if newline then out ..= "\n" end
+	-- awk's bytes are already its own: every print ends in ORS, and a last
+	-- `printf "x"` ends in nothing on purpose.
+	elseif not raw and argv[1] ~= "awk" and out ~= "" and out:sub(-1) ~= "\n" then out ..= "\n" end
+	return out, raw
+end
 
 HANDLERS.find = function(self, argv)
 	-- Two call shapes reach here: the native `find <pattern> [path]` and the GNU
@@ -2433,16 +2460,14 @@ HANDLERS.find = function(self, argv)
 				trailer = outerTrailer
 				return fail("find", output)
 			end
-			if output ~= "" then
-				pieces[#pieces + 1] = output
-			end
+			if not missText then pieces[#pieces + 1] = written(one, output) end
 		end
 		failed, unmatched, missText, trailer = false, false, false, outerTrailer
 		if skipped > 0 then
 			note(string.format("… %d more matches not run (narrow the path or the pattern)",
 				skipped))
 		end
-		return table.concat(pieces, "\n")
+		return table.concat(pieces)
 	end
 
 	local lines: { string } = {}
@@ -2785,7 +2810,7 @@ local function formatHits(hits: { any }, showPath: boolean, showLines: boolean, 
 		end
 		previousLine = hit.line
 	end
-	return table.concat(out, "\n")
+	return endLines(out)
 end
 
 HANDLERS.grep = function(self, argv, stdin)
@@ -3298,7 +3323,7 @@ HANDLERS.sort = function(self, argv, stdin)
 		end
 	end
 
-	local result = table.concat(lines, "\n")
+	local result = endLines(lines)
 	-- -o writes the result to a script instead of returning it, the same way `>`
 	-- does: and through self:write, so it carries an undo recording.
 	local out = valueOf(values, "-o")
@@ -3307,8 +3332,8 @@ HANDLERS.sort = function(self, argv, stdin)
 		if not target then
 			return fail("sort", ensureErr)
 		end
-		local s, writeErr = self:write(instancePath(target), result .. "\n")
-		return s or fail("sort", writeErr)
+		local s, writeErr = self:write(instancePath(target), result)
+		return s and announce({ s }) or fail("sort", writeErr)
 	end
 	return result
 end
@@ -3353,7 +3378,7 @@ HANDLERS.shuf = function(self, argv, stdin)
 		slot[i], slot[j] = slot[j] or j, slot[i] or i
 		out[i] = item(slot[i])
 	end
-	return table.concat(out, "\n")
+	return endLines(out)
 end
 
 -- Adjacent-only, as in bash: `sort | uniq` is the idiom, and silently doing a
@@ -3426,7 +3451,7 @@ HANDLERS.uniq = function(self, argv, stdin)
 			out[index] = string.format("%4d %s", counts[index], line)
 		end
 	end
-	return table.concat(out, "\n")
+	return endLines(out)
 end
 
 HANDLERS.mkdir = function(self, argv)
@@ -3859,7 +3884,7 @@ local function applySed(commands: { SedCommand }, lines: { string }, quiet: bool
 			break
 		end
 	end
-	return table.concat(out, "\n"), nil, quitAll
+	return endLines(out), nil, quitAll
 end
 
 HANDLERS.sed = function(self, argv, stdin)
@@ -3929,13 +3954,13 @@ HANDLERS.sed = function(self, argv, stdin)
 		if flags["-i"] then
 			-- Through :write, so the substitution lands in one undo record like every
 			-- other mutation rather than being the one edit Ctrl+Z cannot reach.
-			local wrote, writeErr = self:write(source.path, result .. "\n")
+			local wrote, writeErr = self:write(source.path, result)
 			if not wrote then
 				-- Named, because with several files the caller cannot tell which one
 				-- stopped it from the message alone.
 				return fail("sed", tostring(source.path) .. ": " .. tostring(writeErr))
 			end
-			parts[#parts + 1] = { path = source.path, body = wrote }
+			parts[#parts + 1] = { path = source.path, body = wrote .. "\n" }
 		else
 			parts[#parts + 1] = { path = source.path, body = result }
 		end
@@ -3949,7 +3974,7 @@ HANDLERS.sed = function(self, argv, stdin)
 	-- `$(sed -i ...)` is empty rather than a list of paths.
 	local rendered = joinFiles(parts, nil, flags["-i"])
 	if flags["-i"] then
-		return announce({ rendered })
+		return announce({ (rendered:gsub("\n$", "")) })
 	end
 	return rendered
 end
@@ -4250,14 +4275,14 @@ HANDLERS.cut = function(self, argv, stdin)
 				out[#out + 1] = table.concat(picked, outputDelimiter)
 			end
 		end
-		parts[#parts + 1] = { path = file.path, body = table.concat(out, "\n") }
+		parts[#parts + 1] = { path = file.path, body = endLines(out) }
 	end
 	-- No `==> path <==` banner: cut is a filter, and coreutils prints none.
 	local rendered: { string } = {}
 	for _, part in ipairs(parts) do
 		rendered[#rendered + 1] = part.body
 	end
-	return table.concat(rendered, "\n")
+	return table.concat(rendered)
 end
 
 -- awk: the language is text/Awk's; this is the command line and the files.
@@ -6007,22 +6032,8 @@ function runtimeApi()
 			local function line(text) return text ~= "" and text:sub(-1) ~= "\n" and text .. "\n" or text end
 			if erroring then return { out = "", code = code, err = line(out) } end
 			if isProse then return { out = "", code = code, err = notes and line(notes) or "", prose = out } end
-			local rawOutput = argv[1] == "cat" or argv[1] == "tr"
-			if argv[1] == "head" or argv[1] == "tail" then
-				local _, values = parse(argv)
-				rawOutput = values["-c"] ~= nil
-			end
-			if argv[1] == "echo" then
-				local newline = true
-				for at = 2, #argv do
-					local flags = argv[at]:match("^%-([neE]+)$")
-					if not flags then break end
-					if flags:find("n", 1, true) then newline = false end
-				end
-				if newline then out ..= "\n" end
-			-- awk's bytes are already its own: every print ends in ORS, and a last
-			-- `printf "x"` ends in nothing on purpose.
-			elseif not rawOutput and argv[1] ~= "awk" then out = line(out) end
+			local rawOutput
+			out, rawOutput = written(argv, out)
 			return { out = out, code = code, err = notes and line(notes) or "",
 				preserveNewline = rawOutput and (stdin == nil or stream.preserveNewline == true) }
 		end,
@@ -6538,9 +6549,9 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		  why = "the echo re-quotes what tokenize took apart" },
 
 		-- cat display flags.
-		{ line = "cat -n Cased.luau", want = "     1\tHumanoid\n     2\thumanoid",
+		{ line = "cat -n Cased.luau", want = "     1\tHumanoid\n     2\thumanoid\n",
 		  why = "cat -n numbers lines" },
-		{ line = "cat -E Cased.luau", want = "Humanoid$\nhumanoid$", why = "cat -E marks line ends" },
+		{ line = "cat -E Cased.luau", want = "Humanoid$\nhumanoid$\n", why = "cat -E marks line ends" },
 		-- cat CONCATENATES. It used to print head's `==> path <==` banner over each
 		-- file, which no cat does and which `cat a b > merged.luau` wrote into the
 		-- script. The banner still exists on head/tail, where it belongs.

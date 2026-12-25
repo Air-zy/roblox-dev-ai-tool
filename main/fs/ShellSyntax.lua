@@ -144,7 +144,7 @@ function Syntax.lex(text: string): { any }
 			local regex = conditional and tokens[#tokens].raw == "=~" and not tail:find("^[;&<>)]")
 			local op = nil
 			if not regex and not tail:find("^[012]?<%(") then
-				op = tail:match("^([012]?<<%-)") or tail:match("^([012]?<<)")
+				op = tail:match("^([012]?<<<)") or tail:match("^([012]?<<%-)") or tail:match("^([012]?<<)")
 					or tail:match("^([012&]?>>)") or tail:match("^([012]?>&[012%-])")
 					or tail:match("^([012&]?>)") or tail:match("^([012]?<)")
 					or tail:match("^(&&)") or tail:match("^(||)") or tail:match("^(;;)")
@@ -167,7 +167,7 @@ function Syntax.lex(text: string): { any }
 				expectDelimiter.delimiter = Syntax.literal(token.raw)
 				expectDelimiter.expand = not token.quoted
 				expectDelimiter = nil
-			elseif op and op:find("<<", 1, true) then
+			elseif op and op:find("<<%-?$") and not op:find("<<<", 1, true) then
 				token.strip = op:sub(-1) == "-"
 				pending[#pending + 1] = token
 				expectDelimiter = token

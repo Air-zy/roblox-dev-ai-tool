@@ -73,7 +73,7 @@ table is pinned by a test — see **Verification**.
 | Output order | stdout and stderr reach the console interleaved in write order, so a diagnostic appears beside the command that produced it. No newline is injected between them, so `printf abc; cat missing` is byte-identical to bash's. |
 | `read` | `-r`, `IFS` splitting, leading/trailing whitespace rules, the remainder-to-the-last-name rule, and a false status at EOF so `while read \|\| [ -n "$line" ]` terminates. |
 | `printf` | Own format grammar: reusable formats, `-v`, `%s %b %c %q %d %i %u %o %x %X %e %f %g`, `*` widths, precisions, flags, escapes, 64-bit integer conversion. Only float digit conversion defers to Luau. |
-| Heredocs | `<<` expands parameters and substitutions; `<<'EOF'` does not; `<<-` strips leading tabs from body and terminator. |
+| Heredocs | `<<` expands parameters and substitutions; `<<'EOF'` does not; `<<-` strips leading tabs from body and terminator. `<<< word` is one expanded word and a newline, neither split nor globbed. |
 | Regex | Real BRE/ERE engine (`text/Regex.lua`), not Lua patterns in costume. `grep` is BRE, `-E`/`egrep` is ERE, `-F`/`fgrep` is literal — and `egrep`/`fgrep` are *definitions*, not aliases, so `egrep '[0-9]'` is a class. |
 | `sort` keys | Repeated `-k F.C,F.C` with `b f n r V` per key, inheriting the command's letters when a key has none; whole-line last resort, dropped by `-s` and `-u`; stable. |
 | Flag bundling | `-rn` is `-r -n`; a value letter ends its bundle (`-nA3` = `-n -A 3`). `head -20` and `-` stay operands. |
@@ -93,7 +93,7 @@ table is pinned by a test — see **Verification**.
 
 ## 3. Lies — divergences that can produce a wrong answer silently
 
-Six remain. The first two are the same root cause.
+Seven remain. The first two are the same root cause.
 
 The list was longer. A 20-area conformance pass run **first-hand through the
 `bash` tool inside Studio** found ten more that a CLI
@@ -159,6 +159,9 @@ Script Editor shows in the gutter. An empty file is 0 lines; a file holding only
 `"\n"` is 1. Left as the only counting rule in the shell, rather than having
 `wc` disagree with `sed -n '$='` and the editor.
 
+For the same reason `head`, `tail` and `sed` end a last line that had no newline,
+where GNU leaves it open.
+
 ### 3.3 `sort -V` orders odd mixes differently
 
 Digit runs compare as numbers, so `v1.9` sorts before `v1.10` and `Part9` before
@@ -177,12 +180,15 @@ The regex engine backtracks, so `[[ abcd =~ ab|abcd ]]` leaves `ab` in
 `BASH_REMATCH` where POSIX has `abcd`; `grep -o` and `sed s///` are the same.
 Whether a line matches is unaffected.
 
-### 3.6 A last line that is empty is dropped
+### 3.6 `sed` prints a header for each of several files
 
-`printf 'a\n\n' | sort | wc -l` is 2 in bash and 1 here, for every command that
-works in lines (`head`, `tail`, `sort`, `uniq`, `sed`, `grep`, `cut`). They hand
-back joined lines, and the newline that ends the text is then taken for the last
-line's own. `cat`, `tr` and `awk` carry bytes and are right.
+`sed s/a/b/ x y` puts `==> x <==` between them as `head` does, where sed prints
+none, so `sed ... x y > z` writes the headers into `z`. `cat x y | sed` does not.
+
+### 3.7 `find -name '[ab].x'` reads the brackets literally
+
+Only `*` and `?` are wildcards in `find -name`, `--include` and `--exclude`, so a
+class finds nothing instead of failing. The shell's own globs do have classes.
 
 ### Closed
 
@@ -227,6 +233,8 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `s/a;b/c/` and `/a;/d` were refused, and `1d # note; d` ran the comment | a script is cut where its commands end, not at every `;`; several `-e` are one script |
 | `$'a\tb'` printed `$a\tb`, and `$'it\'s'` was an unterminated quote | decoded, and quoted like any other string |
 | `grep -n` put a space after the number (`2:   x` for `2:  x`), so a line copied from it had the wrong indentation | GNU's `2:  x` |
+| `head`, `tail`, `sort`, `uniq`, `shuf`, `cut`, `sed` and `grep` dropped a last line that was empty, into files too | every line carries its own newline |
+| `cat -n f; echo x` glued `x` to the last line; `find -exec cat` put a blank line between files, `find -exec grep` a "no matches" | output is the command's bytes and nothing else |
 | `set` was an unknown command, so a script carried on without its `-e` | supported; an option it lacks ends the line |
 | `x=$1` as the first command of a function read the caller's `$1` | reads the function's |
 | `${x?message}` threw away what the line had already printed, and ended the caller from inside a subshell | exits that shell with 1, output kept |
@@ -348,7 +356,7 @@ is the one handler that can report output and an error together (see
   call at its first empty `grep`. Positional parameters do persist, as variables do.
 - Arrays other than `BASH_REMATCH`, `${!x}` and `${x@Q}`.
 - Extended globs, `@(a|b)`, `?(x)`: `[[ $f == *.lua || $f == *.luau ]]` does it.
-- `<<<` and `>(cmd)`.
+- `>(cmd)`.
 - `tee`.
 - `eval`.
 - Base-N arithmetic literals: `$((2#101))`, `$((16#ff))`. Decimal, `0x` and
@@ -639,7 +647,7 @@ seen, because plain `rm x` had it too. Two more criticals from the same pass —
 a substitution's stderr aborting the line, and `$((++i))` silently not
 incrementing — are fixed and pinned against real bash.
 
-**Six divergences remain open**, and the first two share one cause:
+**Seven divergences remain open**, and the first two share one cause:
 
 - **§3.1** a handler returns one string plus a boolean, so a command with
   several operands must choose between reporting its data and reporting its
@@ -653,7 +661,8 @@ incrementing — are fixed and pinned against real bash.
   mix of letters and punctuation.
 - **§3.4** an unquoted `${x:-"a b"}` splits at the space.
 - **§3.5** `a|ab` matches `a`, not the longest branch.
-- **§3.6** line commands drop a last line that is empty.
+- **§3.6** `sed` over several files prints `head`'s headers.
+- **§3.7** `find -name` has no `[ab]`.
 
 The security property worth stating separately, because it is not a fidelity
 question: **expansion output never re-enters the lexer.** An instance named
@@ -687,7 +696,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 160 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 166 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |
