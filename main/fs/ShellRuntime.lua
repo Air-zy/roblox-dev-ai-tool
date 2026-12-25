@@ -140,7 +140,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 	end
 	local context = {
 		vars = state.vars, args = state.args, status = function() return state.status end,
-		list = function(path) return api.list(terminal, path) end,
+		list = function(path, inside) return api.list(terminal, path, inside) end,
 		exists = function(path) return terminal:resolve(path) ~= nil end,
 	}
 	context.diagnostics = {}

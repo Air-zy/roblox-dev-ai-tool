@@ -312,7 +312,7 @@ function Regression.run(Terminal, Shell)
 		contains("rm -rf dest", "removed")
 		assert(not term:resolve("dest"), "rm -rf left its root behind")
 		contains("rm -rf /", "refusing")
-		for _, name in ipairs({ "notes.txt", "config.json", "README.md", "file.custom-ext" }) do
+		for _, name in ipairs({ "notes.txt", "config.json", "README.md", "page.html" }) do
 			local message = assert(term:write(name, "arbitrary text that is not Luau"))
 			assert(not message:find("syntax error", 1, true), name .. " was parsed as Luau")
 			check("cat " .. name, "arbitrary text that is not Luau")
@@ -367,7 +367,7 @@ function Regression.run(Terminal, Shell)
 		file("rightOnly", "return 1", rightDeep)
 		-- Named distinctly: a top-level-only diff can never reach inside `deep`, so
 		-- seeing this at all is the proof that -r descended.
-		contains("diff -r left right", "Only in " .. root .. "/right/deep: rightOnly")
+		contains("diff -r left right", "Only in right/deep: rightOnly.luau")
 		local clash = Instance.new("Folder"); clash.Name, clash.Parent = "clash", leftDeep
 		file("clash", "return 1", rightDeep)
 		contains("diff -r left right", "is a directory while file")
@@ -379,12 +379,15 @@ function Regression.run(Terminal, Shell)
 			parent.Name, parent.Parent = className .. "Package", fixture
 			local child = file("Child", "return {}", parent)
 			file("Grandchild", "return {}", child)
-			local expected = "Child.luau\n\n" .. root .. "/" .. parent.Name .. "/Child:\nGrandchild.luau"
-			check("ls -R " .. parent.Name, expected)
-			check("ls --recursive " .. parent.Name .. ".luau", expected)
-			check("ls -R " .. root .. "/" .. parent.Name .. " | head -20", expected)
-			contains("ls -R .", root .. "/" .. parent.Name .. ":\n" .. expected)
-			assert(Terminal.new(parent):shell("ls -R") == expected,
+			-- Headed by the path as it was typed.
+			local function expected(typed: string, heading: string?): string
+				return (heading or typed) .. ":\nChild.luau\n\n" .. typed .. "/Child:\nGrandchild.luau"
+			end
+			check("ls -R " .. parent.Name, expected(parent.Name))
+			check("ls --recursive " .. parent.Name .. ".luau", expected(parent.Name, parent.Name .. ".luau"))
+			check("ls -R " .. root .. "/" .. parent.Name .. " | head -20", expected(root .. "/" .. parent.Name))
+			contains("ls -R .", expected("./" .. parent.Name))
+			assert(Terminal.new(parent):shell("ls -R") == expected("."),
 				"ls -R from a script cwd missed its descendants")
 			check("ls " .. parent.Name, parent.Name)
 			check("ls -dR " .. parent.Name, parent.Name)
@@ -483,7 +486,7 @@ function Regression.run(Terminal, Shell)
 		check("[[ -f hay.luau && -s hay.luau && -d . && ! -d hay.luau ]] && echo files", "files")
 		check("[[ -r hay.luau ]] 2>/dev/null; echo $?", "2")
 		contains("[[ -r hay.luau ]]", "no permissions")
-		check("grep -H alpha hay.luau", root .. "/hay\n  alpha one")
+		check("grep -H alpha hay.luau", "hay.luau\n  alpha one")
 
 		-- An empty last line is a line, in a file as in a pipe. find -exec writes what
 		-- the command wrote, with nothing between.
@@ -517,7 +520,7 @@ function Regression.run(Terminal, Shell)
 		check("cat p.txt no 2>/dev/null && echo yes || echo no", "a\nb\nno")
 		check("cat box p.txt 2>/dev/null", "a\nb\n")
 		check("head -q -n 1 p.txt no q.txt 2>/dev/null; tail -n 1 no q.txt 2>/dev/null | tail -n 1", "a\nb\nb")
-		check("wc -l no box p.txt q.txt 2>/dev/null | tail -n 1", "3  total")
+		check("wc -l no box p.txt q.txt 2>/dev/null | tail -n 1", "3 total")
 		check("cut -c1 no q.txt 2>/dev/null; sed s/b/B/ no q.txt 2>/dev/null; stat -c %n no q.txt 2>/dev/null", "b\nB\nq.txt")
 		check("grep -h b no p.txt q.txt 2>/dev/null; echo $?; grep -q b no q.txt 2>/dev/null; echo $?; grep -s b no; echo $?",
 			"b\nb\n2\n0\n2")
@@ -611,7 +614,7 @@ function Regression.run(Terminal, Shell)
 		local here = term:shell("pwd")
 		contains("find . -type f", "20 more matches")
 		contains("grep -rl hit .", "20 more files")
-		check("find . -name m7", here .. "/m7")
+		check("find . -name m7", "./m7.luau")
 		check("find . -type f | wc -l; ls | wc -l; grep -rl hit . | wc -l; grep -rL no . | wc -l", "120\n120\n120\n120")
 		check("grep -rn hit . | wc -l; grep -rh hit . | sort | uniq -c", "240\n 240 hit")
 		check("n=0; for f in $(find . -type f); do n=$((n+1)); done; echo $n", "120")
@@ -622,12 +625,39 @@ function Regression.run(Terminal, Shell)
 		-- grep over several files heads each with its path for a reader, and is
 		-- grep's own path:N:text for a command.
 		term:shell("printf 'a\\nb\\nc\\nd\\n' > x.luau; printf 'a\\n' > y.luau")
-		check("grep -n a x.luau y.luau", here .. "/x\n  1:a\n\n" .. here .. "/y\n  1:a")
-		check("grep -n a x.luau y.luau | cat", here .. "/x:1:a\n" .. here .. "/y:1:a")
+		check("grep -n a x.luau y.luau", "x.luau\n  1:a\n\ny.luau\n  1:a")
+		check("grep -n a x.luau y.luau | cat", "x.luau:1:a\ny.luau:1:a")
 		check("grep a x.luau y.luau | cut -d: -f2", "a\na")
 		check("grep -m1 '[ab]' x.luau", "a")
 		check("grep -n -A1 '[ad]' x.luau y.luau > o.txt; cat o.txt",
-			here .. "/x:1:a\n" .. here .. "/x-2-b\n--\n" .. here .. "/x:4:d\n--\n" .. here .. "/y:1:a\n")
+			"x.luau:1:a\nx.luau-2-b\n--\nx.luau:4:d\n--\ny.luau:1:a\n")
+
+		-- One name for a thing, whichever command says it, from the path as typed. A
+		-- script that holds others is a file beside a folder.
+		term:shell("mkdir -p p/src/lib; cd p; printf 'return 1\\n' > src/Main.luau; printf 'return 2\\n' > src/Main/Child.luau; "
+			.. "printf 'return 3\\n' > src/lib/Util.spec.luau; echo hi > src/notes.md; cp -r src old; printf 'return 9\\n' > src/Main/Child.luau")
+		local every = "src/Main.luau\nsrc/Main/Child.luau\nsrc/lib/Util.spec.luau"
+		check("find src -name '*.luau' | sort", every)
+		check("find src/ -type f | grep '[.]luau$' | sort", every)
+		check("grep -rl return src | sort", every)
+		check("grep -rl return | sort", (every:gsub("src/", "old/")) .. "\n" .. every)
+		check("find . -path './src/Main/*'; find src -regex 'src/lib/.*'", "./src/Main/Child.luau\nsrc/lib/Util.spec.luau")
+		check("cd src; find .. -name notes.md | sort; cd ..", "../old/notes.md\n../src/notes.md")
+		check("echo src/*.luau src/*/*; for d in src/*/; do echo $d; done",
+			"src/Main.luau src/Main/Child.luau src/lib/Util.spec.luau\nsrc/Main/\nsrc/lib/")
+		check("ls src src/lib", "src:\nMain.luau\nlib\nnotes.md\n\nsrc/lib:\nUtil.spec.luau")
+		check("find src/lib -name '*.luau' -exec wc -l {} \\;; stat -c %n src/Main.luau", "1 src/lib/Util.spec.luau\nsrc/Main.luau")
+		-- The file is the file: what it holds is not searched, compared or listed as it.
+		check("grep -n return src/Main.luau; grep -rn return src/Main.luau; grep -c return src/Main.luau", "1:return 1\n1:return 1\n1")
+		check("grep -rn return src/Main | cat; find src/Main.luau -type f", "src/Main.luau:1:return 1\nsrc/Main/Child.luau:1:return 9\nsrc/Main.luau")
+		check("diff -rq old src; echo $?", "Files old/Main/Child.luau and src/Main/Child.luau differ\n1")
+		check("echo 'return 7' > src/Main.luau; diff -rq old/Main.luau src/Main.luau; diff -rq old/Main src/Main",
+			"Files old/Main.luau and src/Main.luau differ\nFiles old/Main and src/Main differ\nFiles old/Main/Child.luau and src/Main/Child.luau differ")
+		check("find src | sort", "find: requires a pattern or a test — a path on its own lists the whole subtree, which is what `ls -R` is for")
+		file("Boot.server", "return 1"); check("cat ../../Boot.server.luau; cd ..; rm -r p ../Boot.server.luau 2>/dev/null; ls p 2>/dev/null; echo $?", "return 12")
+		check("printf 'return 1\\n' | tee K.old.luau K.luau.old K.md >/dev/null 2>&1; ls K*; find . -name 'K*.luau'; rm K* 2>/dev/null",
+			"K.luau.old\nK.md\nK.old.luau\n./K.old.luau")
+		check("command -v run; echo $?; command -v cat run", "1\ncat")
 
 		-- tree's filters are the whole name, `a|b` is two, and -P keeps the way there.
 		term:shell("mkdir -p t/Test t/sub/deep; touch t/sub/TestRunner.luau t/sub/deep/Inner.luau t/Main.luau")

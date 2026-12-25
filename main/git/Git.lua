@@ -18,7 +18,7 @@ local Fs = require(script.Parent.Parent:WaitForChild("fs"):WaitForChild("Fs"))
 
 local isScript = Fs.isScript
 local getSource = Fs.getSource
-local instancePath = Fs.instancePath
+local containerPath = Fs.containerPath
 
 -- Fetched once, through pcall, so a Studio without EncodingService reports one
 -- clear "git needs this" instead of failing to load and taking the plugin with
@@ -195,7 +195,7 @@ function Git.pathFor(inst: Instance): (string?, string?)
 	if not suffix then
 		return nil, nil
 	end
-	local path = instancePath(inst):gsub("^/", "")
+	local path = containerPath(inst):gsub("^/", "")
 	if inst.Name:find("/", 1, true) then
 		return nil, path .. ": the name contains \"/\", which is the path separator"
 	end
@@ -849,6 +849,14 @@ function Git.selfTest(): (boolean, string?)
 	if #everything ~= 4 or unnameable ~= 1 or everything[1] ~= "README.md" then
 		return false, string.format("scriptPaths -A kept %d of the right 4 and skipped %d of 1",
 			#everything, unnameable)
+	end
+	-- And back out: a script whose name has a dot in it is still a script.
+	for name, path in pairs({ ["Util.spec"] = "Util.spec.luau", ["README.md"] = "README.md", Main = "Main.luau" }) do
+		local module = Instance.new("ModuleScript")
+		module.Name = name
+		if Git.pathFor(module) ~= path then
+			return false, string.format("%s would be committed as %s", name, tostring(Git.pathFor(module)))
+		end
 	end
 	for _, path in ipairs(everything) do
 		if path == "LICENSE" then

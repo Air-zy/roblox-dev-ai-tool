@@ -91,7 +91,7 @@ function Terminal:current(): Instance
 end
 
 function Terminal:pwd(): string
-	return instancePath(self.cwd)
+	return Fs.containerPath(self.cwd)
 end
 
 function Terminal:cd(path: string?): (boolean, string?)
@@ -373,7 +373,7 @@ export type GrepMatch = { path: string, line: number, text: string, match: boole
 -- `include`/`exclude` filter by the instance's DISPLAYED name, which is what
 -- --include=*.luau is reaching for: the name `ls` printed. `.lua` matches the
 -- same scripts, via Fs.matchesName.
-export type GrepScope = { include: ((string) -> boolean)?, exclude: ((string) -> boolean)? }
+export type GrepScope = { include: ((string) -> boolean)?, exclude: ((string) -> boolean)?, recurse: boolean? }
 
 function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: Fs.GrepOpts?,
 	scopeFilter: GrepScope?): ({ GrepMatch }?, string?)
@@ -381,16 +381,10 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 		return nil, "grep requires a pattern"
 	end
 	local roots = {}
-	if type(path) == "table" then
-		for _, name in ipairs(path) do
-			local target, err = self:resolve(name)
-			if not target then return nil, err end
-			roots[#roots + 1] = target
-		end
-	else
-		local target, err = self:resolve(path)
+	for index, name in ipairs(if type(path) == "table" then path else { path or "" }) do
+		local target, err = self:resolve(name)
 		if not target then return nil, err end
-		roots[1] = target
+		roots[index] = { typed = name, inst = target }
 	end
 	local o: Fs.GrepOpts = opts or {}
 
@@ -406,12 +400,16 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 	-- Include the target: `grep foo Main.luau` means search Main, and walking
 	-- only descendants made that silently return "no matches". GetDescendants
 	-- hands back a fresh table, so prepending to it is safe.
-	local scope, seen, searched = {}, {}, {}
-	for _, target in ipairs(roots) do
-		local branch = target:GetDescendants()
-		table.insert(branch, 1, target)
+	local scope, from, searched = {}, {}, {}
+	for _, root in ipairs(roots) do
+		-- A script is a file, and what it holds is searched only as the folder it
+		-- also is: `grep -r x Main`. Otherwise those lines read as Main's own.
+		local file = isScript(root.inst)
+			and not (filter.recurse and Fs.stripScriptSuffix(root.typed) == nil)
+		local branch = file and {} or root.inst:GetDescendants()
+		table.insert(branch, 1, root.inst)
 		for _, inst in ipairs(branch) do
-			if not seen[inst] then scope[#scope + 1] = inst; seen[inst] = true end
+			if not from[inst] then scope[#scope + 1] = inst; from[inst] = root end
 		end
 	end
 	-- One pcall around the whole walk rather than one per line. The only thing
@@ -432,7 +430,8 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 				source = nil
 			end
 			if source then
-				searched[#searched + 1] = instancePath(inst)
+				local instPath = Fs.under(from[inst].typed, from[inst].inst, inst)
+				searched[#searched + 1] = instPath
 				-- The cap counts MATCHES, not emitted lines, and is applied before
 				-- the context window opens, otherwise `-C 5` would quietly return
 				-- six times the budget and evict the context that made the search
@@ -454,7 +453,6 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 				local total = math.min(taken + refused, o.limit or math.huge)
 				skipped += total - taken
 				if total > 0 then
-					local instPath = instancePath(inst)
 					counts[#counts + 1] = { path = instPath, n = total }
 					for _, hit in ipairs(hits) do
 						results[#results + 1] = {

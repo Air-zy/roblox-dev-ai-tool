@@ -442,14 +442,14 @@ local function paths(field: any, context: any): { string }
 	if not field.magic then return { field.text } end
 	local absolute = field.text:sub(1, 1) == "/"
 	local current = { absolute and "/" or "" }
-	for segment in field.pattern:gmatch("[^/]+") do
+	for segment, slash in field.pattern:gmatch("([^/]+)(/?)") do
 		local nextPaths = {}
 		for _, parent in ipairs(current) do
 			local prefix = parent == "" and "" or parent == "/" and "/" or parent .. "/"
 			if not segment:find("[*?%[]") then
 				nextPaths[#nextPaths + 1] = prefix .. segment:gsub("\\(.)", "%1")
 			else
-				for _, name in ipairs(context.list(parent == "" and "." or parent)) do
+				for _, name in ipairs(context.list(parent == "" and "." or parent, slash ~= "")) do
 					if (name:sub(1, 1) ~= "." or segment:sub(1, 1) == ".") and Words.matches(segment, name) then
 						nextPaths[#nextPaths + 1] = prefix .. name
 					end

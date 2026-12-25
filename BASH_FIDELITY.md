@@ -215,6 +215,15 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `cat src/* > all.luau` wrote the folders' property listings into it | beside a script a container is `Is a directory` |
 | `wc -l folder a` answered for the folder alone, and `which a b` and `command -v a b` for the first | each is answered |
 | `grep -s` on a missing file exited 0; `grep -h` over several files numbered the lines | 2; the bare lines |
+| `find`, `grep`, `wc`, `head`, `stat`, `file`, `du` and `diff` printed `/A/src/Main` for what `ls` called `Main.luau`, so `find src -type f \| grep '\.luau$'` found nothing | one name everywhere, `src/Main.luau`, from the path as it was typed |
+| `ls *.luau` and `for f in *.luau` passed over `Util.spec.luau`, `find -name '*.luau'` counted `notes.md`, and `git push` committed `Util.spec` without its suffix | a dot makes a file name only when the ending is a text file's (`.md .json .csv …`) |
+| `diff -r a b` never looked inside a script that holds others, so trees that differ there compared equal; on two scripts it compared only what they held | both |
+| `grep x Main.luau` searched what `Main` holds and showed those lines as its own | the file; `grep -r x Main` is the folder |
+| `find -path` matched the absolute path, and any part of it | the path it prints, whole |
+| `find src` listed every name with `src` in it | a word that is there is a path |
+| `wc -l f` left the name out, and plain `wc` printed labels, so `awk '{print $2}'` got `lines` | wc's own layout |
+| `echo */` and `for d in */` listed scripts that hold nothing | folders only |
+| `command -v run` named a tool the shell cannot start | nothing, status 1 |
 | `no matches` was data once another command followed: `{ grep zz a; cat a; } \| wc -l` counted it and `x=$(grep zz a; echo y)` held it | dropped whenever a command or a file takes the output |
 | `echo x \| grep -r y` searched the piped text, so a loop's `grep -r` found nothing | with `-r` and no path, the cwd |
 | An unknown command was status 2 | 127 |
@@ -270,6 +279,9 @@ Correct calls, listed so they are not mistaken for the section above.
 - **`ls /` collapses empty services** with a count and a way to see them
   (`ls -a /`). Studio instantiates 100+ services whether the place uses them or
   not.
+- **A script that holds others is listed once**, as `Main.luau`. What it holds is
+  under `Main/`, and `cd Main`, `ls -R`, `find` and `*/` all go in there, but no
+  separate `Main` appears beside the file.
 - **`ls -R` traverses script children.** A Script, LocalScript or ModuleScript
   can own a subtree, so recursive listing descends into it. Plain `ls script`
   still lists the script itself, as does `ls -dR script`.
@@ -310,9 +322,10 @@ Correct calls, listed so they are not mistaken for the section above.
   Nothing here spawns a process for one to be inherited by.
 - **No state persists across Studio restarts.** Variables, functions and the cwd
   belong to the Terminal.
-- **Non-`.luau`/`.lua` names skip the Luau parse check.** `notes.txt`,
-  `config.json` and `README.md` are text; a name with no extension is assumed to
-  be a script, which is what every instance name in a place actually is.
+- **Text files skip the Luau parse check.** `notes.txt`, `config.json` and
+  `README.md` are text, by a list of known endings. Any other name is assumed to
+  be a script and is shown with `.luau`, `data.xyz` included, which is what nearly
+  every dotted name in a place actually is.
 
 ### awk
 
@@ -693,7 +706,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 195 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 196 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

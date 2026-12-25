@@ -205,4 +205,5 @@ export default [
   "set -e; bash -c 'false; echo runs'; sh -c 'set -- p q; echo $2'; echo $#; bash -c 'f() { echo $1; return 4; }; f z; echo $?'; printf '1 2\\n3 4\\n' | xargs -n2 sh -c 'echo $(($0 * $1))'; seq 10 | xargs -n3 sh -c 'echo $# $1' _; echo a | xargs -I{} sh -c 'echo {} | tr a b'; sh -c 'exit 6'; echo no",
   "printf 'a b\\0c\\nd\\0' | while IFS= read -rd '' f; do echo \"[$f]\"; done; printf 'x:y:z' | { read -d : p; echo $p; read -d: q; echo $q; read -d : r; echo \"$r $?\"; }; printf 'b\\0a\\nz\\0a\\0' | sort -z | tr '\\0' '|'; echo; printf 'b\\0a\\0b\\0' | sort -zu | xargs -0 echo; echo in | { read -p 'say: ' v; echo $v; }",
   '{ echo a | grep zz; echo b; } | wc -l; x=$(echo a | grep zz; echo y); echo "$x"; f() { echo a | grep zz; echo k; }; f | cat; for i in 1 2; do echo a | grep zz; echo $i; done | wc -l',
+  'printf "a b\\nc\\n" | wc; printf "a b\\nc\\n" | wc -l; printf "a b\\nc\\n" | wc -cl; printf "a\\n" | wc - | tr -s " "; wc -l <<< x; printf "" | wc -w; seq 3 | wc -mL; printf "a b\\n" | wc | awk "{print \\$2}"',
 ];

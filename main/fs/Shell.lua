@@ -1251,10 +1251,10 @@ HANDLERS.ls = function(self, argv)
 		return flags["-d"] or isScript(inst) and (not flags["-R"] or #inst:GetChildren() == 0)
 	end
 
-	local function show(rows: { any }, header: boolean)
+	local function show(rows: { any }, nested: boolean)
 		for _, row in ipairs(rows) do
 			breathe()
-			if hideEmpty and not header and #row.inst:GetChildren() == 0 then
+			if hideEmpty and not nested and #row.inst:GetChildren() == 0 then
 				hidden += 1
 			elseif budget <= 0 then
 				skipped += 1
@@ -1270,7 +1270,7 @@ HANDLERS.ls = function(self, argv)
 		end
 	end
 
-	local function listOne(path: string?, header: boolean, known: Instance?): string?
+	local function listOne(path: string?, header: boolean, known: Instance?, nested: boolean?): string?
 		local inst, resolveErr = known, nil
 		if not inst then
 			inst, resolveErr = self:resolve(path)
@@ -1296,12 +1296,14 @@ HANDLERS.ls = function(self, argv)
 			end
 			out[#out + 1] = (path or ".") .. ":"
 		end
-		show(rows, header)
+		show(rows, known ~= nil and (nested or #operands > 1))
 		-- -R descends after listing, which is the order bash prints them in.
 		if flags["-R"] and not entryOnly then
+			local base = (path or "."):gsub("/+$", "")
+			base = isScript(inst) and Fs.stripScriptSuffix(base) or base
 			for _, row in ipairs(rows) do
 				if #row.inst:GetChildren() > 0 then
-					local err2 = listOne(instancePath(row.inst), true, row.inst)
+					local err2 = listOne(base .. "/" .. row.inst.Name, true, row.inst, true)
 					if err2 then
 						return err2
 					end
@@ -1324,7 +1326,7 @@ HANDLERS.ls = function(self, argv)
 	end
 
 	if #operands == 0 then
-		local walkErr = listOne(nil, false)
+		local walkErr = listOne(nil, flags["-R"] == true)
 		if walkErr then return fail("ls", walkErr) end
 	else
 		-- What is not looked inside comes first and is sorted as one list, as GNU
@@ -1344,7 +1346,7 @@ HANDLERS.ls = function(self, argv)
 		lsSort(containers, flags)
 		show(entries, true)
 		for _, row in ipairs(containers) do
-			local walkErr = listOne(row.name, #operands > 1, row.inst)
+			local walkErr = listOne(row.name, #operands > 1 or flags["-R"] == true, row.inst)
 			if walkErr then complain("ls", walkErr) end
 		end
 	end
@@ -1527,7 +1529,6 @@ end
 -- have no source at all, and inventing a value for a format string is the one
 -- place a wrong answer is guaranteed to be believed.
 local STAT_FIELDS: { [string]: (Instance) -> string } = {
-	n = function(inst) return Fs.displayName(inst) end,
 	N = function(inst) return instancePath(inst) end,
 	F = function(inst) return inst.ClassName end,
 	i = function(inst) return Fs.debugId(inst) end,
@@ -1552,6 +1553,8 @@ HANDLERS.stat = function(self, argv)
 			local rendered = format:gsub("%%(.)", function(spec)
 				if spec == "%" then
 					return "%"
+				elseif spec == "n" then
+					return path
 				end
 				local field = STAT_FIELDS[spec]
 				if not field then
@@ -1632,7 +1635,7 @@ local function inputs(self: any, operands: { string }, stdin: string?, carryOn: 
 		local target, err = self:resolve(path)
 		local source = target and getSource(target)
 		if source then
-			out[#out + 1] = { path = instancePath(target), text = source }
+			out[#out + 1] = { path = path, text = source }
 		else
 			local why = target and "not a script: " .. instancePath(target) or err
 			if not carryOn then return nil, why end
@@ -1757,10 +1760,6 @@ end
 -- wc returned "238 lines", prose, not a number, so it composed with nothing and
 -- `for f in ...; wc -l < $f` produced a column of sentences. The flags were
 -- ignored entirely on a file operand, which is the same shape of bug as head -c.
---
--- Asked for one count, you get one number. Asked for nothing in particular, you
--- get all three labelled, because that is a human reading /sh and there is no
--- second field for them to mistake it for.
 HANDLERS.wc = function(self, argv, stdin)
 	local flags, _, operands = parse(argv)
 	-- A container's only size is its children, which is a real answer to
@@ -1774,53 +1773,45 @@ HANDLERS.wc = function(self, argv, stdin)
 		return inputErr and fail("wc", inputErr) or ""
 	end
 
-	-- One row per file plus a total, the way wc does it. Asked for one count you
-	-- get one number: it used to return "238 lines", prose, which composes with
-	-- nothing, so `wc -l < f` produced a sentence where a number was expected.
-	local function row(text: string): (number, number, number, number, number)
-		local lines = #splitLines(text)
-		local words = select(2, text:gsub("%S+", ""))
+	-- In wc's order, whatever order they were asked for in.
+	local columns = {}
+	for index, flag in ipairs({ "-l", "-w", "-m", "-c", "-L" }) do
+		if flags[flag] then columns[#columns + 1] = index end
+	end
+	if #columns == 0 then columns = { 1, 2, 4 } end
+
+	local rows: { { any } } = {}
+	local totals: { any } = { 0, 0, 0, 0, 0, name = "total" }
+	for _, file in ipairs(files) do
+		local text = file.text
+		local lines = splitLines(text)
+		local longest = 0
+		for _, line in ipairs(lines) do
+			longest = math.max(longest, #line)
+		end
 		-- -m counts CHARACTERS, which is not #text the moment a comment holds a
 		-- non-ASCII character. utf8.len returns nil on malformed input, and bytes
 		-- are the honest fallback there.
-		local chars = utf8.len(text) or #text
-		local longest = 0
-		for _, line in ipairs(splitLines(text)) do
-			longest = math.max(longest, #line)
-		end
-		return lines, words, #text, chars, longest
-	end
-
-	local function render(lines: number, words: number, bytes: number,
-		chars: number, longest: number): string
-		local counts: { string } = {}
-		if flags["-l"] then counts[#counts + 1] = tostring(lines) end
-		if flags["-w"] then counts[#counts + 1] = tostring(words) end
-		if flags["-c"] then counts[#counts + 1] = tostring(bytes) end
-		if flags["-m"] then counts[#counts + 1] = tostring(chars) end
-		if flags["-L"] then counts[#counts + 1] = tostring(longest) end
-		if #counts > 0 then
-			return table.concat(counts, " ")
-		end
-		-- Nothing asked for in particular: all three labelled, because that is a
-		-- human reading /sh and there is no second field to mistake it for.
-		return string.format("%d lines  %d words  %d bytes", lines, words, bytes)
-	end
-
-	local out: { string } = {}
-	local totals = { 0, 0, 0, 0, 0 }
-	for _, file in ipairs(files) do
-		local lines, words, bytes, chars, longest = row(file.text)
-		totals[1] += lines
-		totals[2] += words
-		totals[3] += bytes
-		totals[4] += chars
+		local counts: { any } = { #lines, select(2, text:gsub("%S+", "")), utf8.len(text) or #text, #text, longest }
+		for index = 1, 4 do totals[index] += counts[index] end
 		totals[5] = math.max(totals[5], longest)
-		local text = render(lines, words, bytes, chars, longest)
-		out[#out + 1] = #operands > 1 and (text .. "  " .. tostring(file.path)) or text
+		counts.name = file.path
+		rows[#rows + 1] = counts
 	end
-	if #operands > 1 then
-		out[#out + 1] = render(totals[1], totals[2], totals[3], totals[4], totals[5]) .. "  total"
+	if #operands > 1 then rows[#rows + 1] = totals end
+
+	-- As wide as the byte total, which is how wc has it: it asks for the sizes
+	-- before it reads. A pipe has none, and gets 7.
+	local width = #operands < 2 and #columns == 1 and 1
+		or math.max(#tostring(totals[4]), (#operands == 0 or table.find(operands, "-")) and 7 or 1)
+	local out: { string } = {}
+	for _, counts in ipairs(rows) do
+		local cells: { string } = {}
+		for _, column in ipairs(columns) do
+			cells[#cells + 1] = string.format("%" .. width .. "d", counts[column])
+		end
+		cells[#cells + 1] = counts.name
+		out[#out + 1] = table.concat(cells, " ")
 	end
 	return table.concat(out, "\n")
 end
@@ -1909,7 +1900,7 @@ HANDLERS.du = function(self, argv)
 				local own, isBytes = Fs.size(inst)
 				lines[#lines + 1] = string.format("%s\t%s",
 					render(isScript(inst) and own or size, isScript(inst) and isBytes),
-					instancePath(inst))
+					Fs.under(operands[1] or ".", target, inst))
 			end
 			for _, child in ipairs(inst:GetChildren()) do
 				walk(child, depth + 1)
@@ -2029,6 +2020,17 @@ HANDLERS.find = function(self, argv)
 	local minDepth: number? = nil
 	local maxDepth: number? = nil
 	local deleting, separator = false, "\n"
+	-- The root being walked, as it was typed: what is under it is named from there.
+	local typed, root = ".", nil :: Instance?
+	-- -path and -regex ask about the path that would be printed, in any of the
+	-- spellings -name takes for the last part of it.
+	local function pathMatches(inst: Instance, matches: (string) -> boolean): boolean
+		local path = Fs.under(typed, root :: Instance, inst)
+		if matches(path) then return true end
+		if displayName(inst) == inst.Name then return false end
+		local bare = path:gsub("%.luau$", "")
+		return matches(bare) or matches(bare .. ".lua")
+	end
 	local exec: { command: { string }, batch: boolean }? = nil
 	-- Which `-o` branch each action was written in. GNU binds -a tighter than -o
 	-- and evaluates left to right, so in `-name x -o -name E -delete` the delete
@@ -2088,9 +2090,9 @@ HANDLERS.find = function(self, argv)
 				return Fs.matchesName(inst, matches)
 			end)
 		elseif arg == "-path" or arg == "-ipath" then
-			local matches = nameMatcher(value :: string)
+			local matches = nameMatcher(value :: string, { exact = true, caseSensitive = arg == "-path" })
 			add(function(inst)
-				return matches(instancePath(inst))
+				return pathMatches(inst, matches)
 			end)
 		elseif arg == "-regex" or arg == "-iregex" then
 			-- GNU find anchors -regex to the WHOLE path, which is the part people
@@ -2103,7 +2105,7 @@ HANDLERS.find = function(self, argv)
 				return fail("find", compileErr)
 			end
 			add(function(inst)
-				return program:find(instancePath(inst)) ~= nil
+				return pathMatches(inst, function(path) return program:find(path) ~= nil end)
 			end)
 		elseif arg == "-type" then
 			-- `-type f` and `-type d` are the reflex; LuaSourceContainer is the
@@ -2309,8 +2311,8 @@ HANDLERS.find = function(self, argv)
 	-- which is GNU's rule and the shape the model writes; with none there is
 	-- nothing else the word could be, so the first is the native `find <pattern>`
 	-- and any after it are paths. A word with a slash in it, or beside -exec or
-	-- -delete, is a path all the same: `find src -delete` is not every name with
-	-- src in it.
+	-- -delete, is a path all the same, and so is one that is there: `find src` is
+	-- not every name with src in it.
 	--
 	-- ROOTS, plural, because `find /A /B -name x` is how the search gets written
 	-- the moment there is more than one place to look, and it is the exact shape
@@ -2324,7 +2326,8 @@ HANDLERS.find = function(self, argv)
 	for _, arg in ipairs(bare) do
 		if arg:sub(1, 1) == "/" or arg == "." or arg == ".." then
 			roots[#roots + 1] = arg
-		elseif total == 0 and not pattern and not (deleting or exec) and not arg:find("/", 1, true) then
+		elseif total == 0 and not pattern and not (deleting or exec) and not arg:find("/", 1, true)
+			and not self:resolve(arg) then
 			pattern = arg
 		else
 			roots[#roots + 1] = arg
@@ -2387,7 +2390,7 @@ HANDLERS.find = function(self, argv)
 	-- to overlap — `find / /Workspace` is legal and names some instances twice,
 	-- and -delete below would then try to destroy the same one twice.
 	local found: { Instance } = {}
-	local seen: { [Instance]: boolean } = {}
+	local seen: { [Instance]: string } = {}
 	local skipped = 0
 	-- "." is the cwd, which is what a find with no path at all searches.
 	if #roots == 0 then
@@ -2395,7 +2398,10 @@ HANDLERS.find = function(self, argv)
 	end
 	local acting = deleting or exec ~= nil
 	for _, where in ipairs(roots) do
-		local batch, err = self:find(where, test, { minDepth = minDepth, maxDepth = maxDepth, all = acting })
+		typed, root = where, self:resolve(where)
+		-- `Main.luau` is the file; what the script holds is under `Main`.
+		local file = root and isScript(root) and Fs.stripScriptSuffix(where)
+		local batch, err = self:find(where, test, { minDepth = minDepth, maxDepth = file and 0 or maxDepth, all = acting })
 		if not batch then
 			complain("find", err)
 			continue
@@ -2403,7 +2409,7 @@ HANDLERS.find = function(self, argv)
 		skipped += ((batch :: any).skipped or 0)
 		for _, inst in ipairs(batch) do
 			if not seen[inst] then
-				seen[inst] = true
+				seen[inst] = Fs.under(where, root :: Instance, inst)
 				-- Capped across the whole command, not per root: N roots must not
 				-- buy N times the ceiling every other search is held to.
 				if #found >= MAX_LIST and not (self.toFile or acting) then
@@ -2494,7 +2500,7 @@ HANDLERS.find = function(self, argv)
 		local paths: { string } = {}
 		for _, inst in ipairs(found) do
 			if claims(inst, "exec") then
-				paths[#paths + 1] = instancePath(inst)
+				paths[#paths + 1] = seen[inst]
 			end
 		end
 		-- `{}` is replaced wherever it appears, which is what find(1) does; with no
@@ -2566,7 +2572,7 @@ HANDLERS.find = function(self, argv)
 	local breathe = Fs.breather()
 	for _, inst in ipairs(found) do
 		breathe()
-		lines[#lines + 1] = instancePath(inst)
+		lines[#lines + 1] = seen[inst]
 	end
 	if skipped > 0 then
 		-- A note, not a result row: `find / -name '*.luau' | wc -l` counts files.
@@ -2590,7 +2596,7 @@ local function whichOne(self: any, name: string, where: string?, all: boolean): 
 		return name .. ": shell builtin"
 	end
 	if isSeparateTool(name) then
-		return name .. ": separate tool, not a shell command"
+		return complain("which", name .. ": separate tool, not a shell command")
 	end
 	local why = UNSUPPORTED[name]
 	if why then
@@ -2808,12 +2814,10 @@ HANDLERS.command = function(self, argv)
 		what = "a shell function"
 	elseif HANDLERS[name] then
 		what = "a shell builtin"
-	elseif isSeparateTool(name) then
-		what = "a separate tool, not a shell command"
 	end
 	if flags["-V"] then
 		if not what then
-			return fail("command", name .. ": not found")
+			return fail("command", name .. (isSeparateTool(name) and ": separate tool, not a shell command" or ": not found"))
 		end
 		return name .. " is " .. what
 	end
@@ -3107,7 +3111,8 @@ HANDLERS.grep = function(self, argv, stdin)
 			or miss("no matches")
 	end
 
-	local scope = { include = nameFilter(values["--include"]), exclude = nameFilter(values["--exclude"]) }
+	local recurse = flags["-r"] or flags["-R"]
+	local scope = { include = nameFilter(values["--include"]), exclude = nameFilter(values["--exclude"]), recurse = recurse }
 	-- A path that does not resolve is left out. -s keeps quiet about it, and it is
 	-- status 2 either way.
 	local found: { string } = {}
@@ -3129,6 +3134,10 @@ HANDLERS.grep = function(self, argv, stdin)
 		return fail("grep", err)
 	end
 	local matches = countMatches(hits)
+	-- One file was named, and it is all that was searched.
+	local only = type(path) == "string" and self:resolve(path) or nil
+	local single = only ~= nil and getSource(only) ~= nil
+		and not (recurse and #only:GetChildren() > 0 and Fs.stripScriptSuffix(path) == nil)
 
 	if flags["-q"] then
 		if matches == 0 then
@@ -3212,8 +3221,7 @@ HANDLERS.grep = function(self, argv, stdin)
 		-- named script counts bare and a subtree counts per file — which is what
 		-- `grep -rc X dir | grep -v ":0"` is written against. -h forces the bare
 		-- total, -H forces the prefix, as everywhere else.
-		local target = type(path) ~= "table" and self:resolve(path) or nil
-		local perFile = not flags["-h"] and (flags["-H"] == true or not (target and getSource(target)))
+		local perFile = not flags["-h"] and (flags["-H"] == true or not single)
 		if not perFile then
 			local total = 0
 			for _, entry in ipairs(counts) do
@@ -3242,8 +3250,6 @@ HANDLERS.grep = function(self, argv, stdin)
 	-- The path header stays for a subtree or several files, where a match with no
 	-- path is unusable. That rendering is a deliberate divergence from GNU's
 	-- `path:line` (see BASH_FIDELITY §4); printing it for ONE file was not.
-	local only = type(path) ~= "table" and path ~= nil and self:resolve(path) or nil
-	local single = only ~= nil and getSource(only) ~= nil
 	local showPath = flags["-H"] == true or (not flags["-h"] and not single)
 	local flat = self.toFile == true
 	local body = formatHits(hits, showPath, flags["-n"] == true or showPath and not (single or flat),
@@ -4214,9 +4220,8 @@ local function unified(script: { Diff.Op }, a: { string }, b: { string },
 end
 
 -- Compare one pair of scripts. Split out so -r can call it per child.
-local function diffOne(self: any, a: Instance, b: Instance,
+local function diffOne(self: any, a: Instance, b: Instance, pathA: string, pathB: string,
 	flags: { [string]: boolean }, values: { [string]: { string } }): string
-	local pathA, pathB = instancePath(a), instancePath(b)
 	local srcA, srcB = getSource(a), getSource(b)
 	if not srcA or not srcB then
 		local which = not srcA and pathA or pathB
@@ -4254,10 +4259,10 @@ local function diffOne(self: any, a: Instance, b: Instance,
 	if not changed then
 		-- -s says so out loud; without it identical files are silence, which is
 		-- what makes `diff a b && echo same` work.
-		return flags["-s"] and string.format("%s and %s are identical", pathA, pathB) or ""
+		return flags["-s"] and string.format("Files %s and %s are identical", pathA, pathB) or ""
 	end
 	if flags["-q"] then
-		return string.format("%s and %s differ", pathA, pathB)
+		return string.format("Files %s and %s differ", pathA, pathB)
 	end
 
 	if flags["-y"] then
@@ -4289,7 +4294,7 @@ HANDLERS.diff = function(self, argv)
 	-- reason the command is scriptable. The output was right and only the status
 	-- lied, which is the combination that gets believed.
 	if not flags["-r"] then
-		local text = diffOne(self, a, b, flags, values)
+		local text = diffOne(self, a, b, operands[1], operands[2], flags, values)
 		if text ~= "" and not failed then
 			unmatched = true
 		end
@@ -4306,7 +4311,7 @@ HANDLERS.diff = function(self, argv)
 	-- that do not match, which is the one answer a diff must never invent.
 	local out: { string } = {}
 	local breathe = Fs.breather()
-	local function walk(left: Instance, right: Instance)
+	local function walk(left: Instance, right: Instance, pathA: string, pathB: string)
 		breathe()
 		-- GetChildren has no defined order, and diff(1) reports in name order.
 		-- Without this the same two trees compare differently between runs.
@@ -4317,31 +4322,40 @@ HANDLERS.diff = function(self, argv)
 			seen[childA.Name] = true
 			local childB = right:FindFirstChild(childA.Name)
 			local fileA, fileB = isScript(childA), childB ~= nil and isScript(childB)
+			local nameA, nameB = pathA .. "/" .. displayName(childA), pathB .. "/" .. (childB and displayName(childB) or "")
 			if not childB then
-				out[#out + 1] = string.format("Only in %s: %s", instancePath(left), childA.Name)
+				out[#out + 1] = string.format("Only in %s: %s", pathA, displayName(childA))
 			elseif fileA ~= fileB then
 				-- diff(1) names the mismatch rather than reporting the pair as equal.
 				out[#out + 1] = string.format("File %s is a %s while file %s is a %s",
-					instancePath(childA), fileA and "regular file" or "directory",
-					instancePath(childB), fileB and "regular file" or "directory")
+					nameA, fileA and "regular file" or "directory",
+					nameB, fileB and "regular file" or "directory")
 			elseif fileA then
-				local text = diffOne(self, childA, childB, flags, values)
+				local text = diffOne(self, childA, childB, nameA, nameB, flags, values)
 				if text ~= "" then
 					out[#out + 1] = text
 				end
-			else
-				walk(childA, childB)
+			end
+			-- A script can hold others, and those are compared as well.
+			if childB and fileA == fileB then
+				walk(childA, childB, pathA .. "/" .. childA.Name, pathB .. "/" .. childB.Name)
 			end
 		end
 		local others = right:GetChildren()
 		table.sort(others, function(x, y) return x.Name < y.Name end)
 		for _, childB in ipairs(others) do
 			if not seen[childB.Name] then
-				out[#out + 1] = string.format("Only in %s: %s", instancePath(right), childB.Name)
+				out[#out + 1] = string.format("Only in %s: %s", pathB, displayName(childB))
 			end
 		end
 	end
-	walk(a, b)
+	if isScript(a) and isScript(b) then
+		local text = diffOne(self, a, b, operands[1], operands[2], flags, values)
+		if text ~= "" then out[1] = text end
+	end
+	-- Named as files, they are only that.
+	local files = isScript(a) and isScript(b) and Fs.stripScriptSuffix(operands[1]) and Fs.stripScriptSuffix(operands[2])
+	if not files then walk(a, b, (operands[1]:gsub("/+$", "")), (operands[2]:gsub("/+$", ""))) end
 	if #out > 0 then
 		unmatched = true
 	end
@@ -4683,7 +4697,7 @@ HANDLERS.file = function(self, argv)
 			kind ..= string.format(" (%d children)", #target:GetChildren())
 		end
 		out[#out + 1] = flags["-b"] and kind
-			or string.format("%s: %s", instancePath(target), kind)
+			or string.format("%s: %s", path, kind)
 	end
 	return table.concat(out, "\n")
 end
@@ -5604,7 +5618,7 @@ HANDLERS.git = function(self, argv)
 		-- what turns `.`, `..` and a case-folded service name into the one path
 		-- the walk can build on. One that does not exist yet has no such answer
 		-- and is taken as written.
-		local base = existing and instancePath(existing)
+		local base = existing and Fs.containerPath(existing)
 			or (dest:sub(1, 1) == "/" and dest or (self:pwd() .. "/" .. dest))
 		base = base:gsub("//+", "/"):gsub("^/", ""):gsub("/$", "")
 		local prefix = base == "" and "" or (base .. "/")
@@ -6207,9 +6221,15 @@ end
 function runtimeApi()
 	return {
 		breathe = Fs.breather(),
-		list = function(term, path)
+		-- `inside` asks for what a pattern can go on into: a script only when it
+		-- holds something, and by the name its children's paths have.
+		list = function(term, path, inside)
 			local rows = term:ls(path) or {}
-			local names = {}; for _, row in ipairs(rows) do names[#names + 1] = row.name end
+			local names = {}
+			for _, row in ipairs(rows) do
+				if not inside then names[#names + 1] = row.name
+				elseif not isScript(row.inst) or #row.inst:GetChildren() > 0 then names[#names + 1] = row.inst.Name end
+			end
 			return names
 		end,
 		read = function(term, path)
@@ -6577,7 +6597,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 	probe.cwd = savedCwd
 	grepFixture:Destroy()
 	do
-		local headers = select(2, grepOut:gsub("\n?/[AB]\n", ""))
+		local headers = select(2, grepOut:gsub("\n?[AB]%.luau\n", ""))
 		if headers ~= 2 then
 			return false, string.format("grep emitted %d headers for 3 hits in 2 scripts, want 2:\n%s",
 				headers, grepOut)
@@ -6589,8 +6609,8 @@ function Shell.selfTest(probe: any): (boolean, string?)
 	-- bare because it was one input. All three go through the per-file counts,
 	-- never through the grouping the header check above pins — that separation is
 	-- still what this is here to catch.
-	if grepCount ~= "/A:2\n/B:1" then
-		return false, string.format("grep -c over a container returned %q, want /A:2 and /B:1",
+	if grepCount ~= "A.luau:2\nB.luau:1" then
+		return false, string.format("grep -c over a container returned %q, want A.luau:2 and B.luau:1",
 			grepCount)
 	end
 	if grepTotal ~= "3" then
@@ -6680,8 +6700,8 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		{ line = "head -c 5 Sample.luau", want = "alpha", why = "head -c counts bytes" },
 		{ line = "tail -c 8 Sample.luau", want = "epsilon\n", why = "tail -c counts bytes" },
 		-- A number, not "5 lines". Prose composes with nothing.
-		{ line = "wc -l Sample.luau", want = "5", why = "wc -l returns a number" },
-		{ line = "wc -w Sample.luau", want = "5", why = "wc -w returns a number" },
+		{ line = "wc -l Sample.luau", want = "5 Sample.luau", why = "wc -l names the file" },
+		{ line = "wc -w < Sample.luau", want = "5", why = "wc -w returns a number" },
 		-- The headline complaint: this used to report `no child named "3"`,
 		-- blaming the argument for the flag's absence.
 		{ line = "grep -A 1 beta Sample.luau", want = "beta\ngamma",
@@ -6734,12 +6754,12 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		  why = "tail -n +N is from line N" },
 		-- Several operands. Both used to read only the first and say nothing.
 		{ line = "head -n 1 Sample.luau Cased.luau",
-		  want = "==> /Sample <==\nalpha\n\n==> /Cased <==\nHumanoid",
+		  want = "==> Sample.luau <==\nalpha\n\n==> Cased.luau <==\nHumanoid",
 		  why = "head reads every operand, with headers" },
-		{ line = "wc -l Sample.luau Cased.luau", want = "5  /Sample\n2  /Cased\n7  total",
+		{ line = "wc -l Sample.luau Cased.luau", want = " 5 Sample.luau\n 2 Cased.luau\n 7 total",
 		  why = "wc totals across operands" },
-		{ line = "wc -m Cased.luau", want = "18", why = "wc -m counts characters" },
-		{ line = "wc -L Sample.luau", want = "7", why = "wc -L is the longest line" },
+		{ line = "wc -m < Cased.luau", want = "18", why = "wc -m counts characters" },
+		{ line = "wc -L < Sample.luau", want = "7", why = "wc -L is the longest line" },
 
 		-- grep: -e takes a value and repeats, which is also the alternation
 		-- luaPattern has to refuse. -w/-x wrap, -o extracts, -m caps, -q is silent.
@@ -6754,7 +6774,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		{ line = "grep -c -m 1 a Sample.luau", want = "1", why = "grep -m caps matches per file" },
 		{ line = "grep -q alpha Sample.luau", want = "", why = "grep -q prints nothing" },
 		{ line = "grep -h alpha Sample.luau", want = "alpha", why = "grep -h drops the path" },
-		{ line = "grep -H alpha Sample.luau", want = "/Sample\n  alpha",
+		{ line = "grep -H alpha Sample.luau", want = "Sample.luau\n  alpha",
 		  why = "-H forces the path back on, and is not -n" },
 		{ line = "grep -n alpha Sample.luau", want = "1:alpha",
 		  why = "one file numbers its lines only under -n" },
@@ -6875,11 +6895,11 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		-- that refused .lua had the harness contradicting itself.
 		{ line = "find . -name '*.lua' | wc -l", want = "7",
 		  why = "find -name matches .lua for the same scripts" },
-		{ line = "grep -rl beta . --include=*.lua", want = "/Sample",
+		{ line = "grep -rl beta . --include=*.lua", want = "./Sample.luau",
 		  why = "--include=*.lua filters the same scripts as *.luau" },
 		{ line = "grep -rl beta . --exclude=*.lua", want = "no matches",
 		  why = "--exclude=*.lua excludes them too" },
-		{ line = "find . -name Sample", want = "/Sample",
+		{ line = "find . -name Sample", want = "./Sample.luau",
 		  why = "find -name matches the real name" },
 		-- -name is a GLOB, so a wildcard-free pattern is the whole name. It used
 		-- to be a case-insensitive substring, which quietly returned more than was
@@ -6888,10 +6908,10 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		  why = "-name is not a substring search" },
 		{ line = "find . -name sample", want = "no matches",
 		  why = "-name is case-sensitive" },
-		{ line = "find . -iname sample", want = "/Sample",
+		{ line = "find . -iname sample", want = "./Sample.luau",
 		  why = "-iname is the case-insensitive one, and now the only one" },
 		-- The bare form is this harness's own shorthand and stays forgiving.
-		{ line = "find ample", want = "/Sample",
+		{ line = "find ample", want = "./Sample.luau",
 		  why = "`find <pattern>` is still a loose substring search" },
 
 		-- A miss is PROSE, and prose is not data. `no matches` used to flow down
@@ -7039,7 +7059,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		-- every pipe the loop feeds.
 		{ line = "for f in a b c; do echo $f; done", want = "a\nb\nc",
 		  why = "for iterates its word list" },
-		{ line = "for f in Sample.luau; do wc -l $f; done", want = "5",
+		{ line = "for f in Sample.luau; do wc -l $f; done", want = "5 Sample.luau",
 		  why = "the loop variable reaches the body" },
 		{ line = "for f in *.luau; do echo $f; done | wc -l", want = "7",
 		  why = "the word list is globbed and the loop can feed a pipeline" },
@@ -7062,7 +7082,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		  why = "a loop feeds a pipeline with statements after it" },
 		-- `$(...)`. Without it this line did not fail: the word list was the single
 		-- literal token `$(echo`, so the loop ran once over text nobody wrote.
-		{ line = "for f in $(echo Sample.luau); do wc -l $f; done", want = "5",
+		{ line = "for f in $(echo Sample.luau); do wc -l $f; done", want = "5 Sample.luau",
 		  why = "$(...) produces the loop's word list" },
 		-- ...and inside a loop BODY, which is a different parser: parseLoop cuts
 		-- the body out and re-chunks it, and it was the one that did not carry

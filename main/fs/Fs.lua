@@ -409,7 +409,10 @@ function Fs.grepLines(lines: { string }, programs: { any }, opts: GrepOpts?): ({
 end
 
 -- Paths
-local function instancePath(inst: Instance): string
+--
+-- Where a thing sits when it is looked inside: `pwd`, the heading over a listing,
+-- the front of its children's paths. A script's own path is instancePath.
+local function containerPath(inst: Instance): string
 	if inst == game then
 		return "/"
 	end
@@ -431,7 +434,40 @@ local function instancePath(inst: Instance): string
 	end
 	return "/" .. table.concat(parts, "/")
 end
+Fs.containerPath = containerPath
+
+-- The path of the thing itself, ending as `ls` names it. A script that holds
+-- others is therefore a file beside a folder: `/A/Main.luau`, `/A/Main/Child.luau`.
+local function instancePath(inst: Instance): string
+	local path = containerPath(inst)
+	if scratch[inst] or Fs.displayName(inst) == inst.Name then return path end
+	return path .. ".luau"
+end
 Fs.instancePath = instancePath
+
+-- What `inst` is called when it was reached through `typed`, which is `root`:
+-- `src` gives `src/a/Main.luau`, and `.` gives `./a/Main.luau`. An empty `typed`
+-- leaves the front off, for a command that was given no path.
+function Fs.under(typed: string, root: Instance, inst: Instance): string
+	if inst == root then
+		if typed == "" then return instancePath(inst) end
+		-- `src/Main` may be the folder; the script itself is `src/Main.luau`.
+		local bare = Fs.displayName(inst) ~= inst.Name and typed:sub(-#inst.Name) == inst.Name
+		return bare and typed .. ".luau" or typed
+	end
+	local parts = { Fs.displayName(inst) }
+	local current = inst.Parent
+	while current and current ~= root do
+		parts[#parts + 1] = current.Name
+		current = current.Parent
+	end
+	if not current then return instancePath(inst) end
+	for i = 1, #parts // 2 do
+		parts[i], parts[#parts + 1 - i] = parts[#parts + 1 - i], parts[i]
+	end
+	local rest = table.concat(parts, "/")
+	return typed == "" and rest or (typed:gsub("/+$", "")) .. "/" .. rest
+end
 
 -- One child by name: the exact name, or a script addressed by the displayed
 -- `.luau` form that `ls` prints. Shared with the slash fallback in resolve so
@@ -473,6 +509,9 @@ local function findChild(parent: Instance, name: string): (Instance?, string?)
 		if not bare then
 			return nil
 		end
+		-- A script really named `Main.server` is listed as `Main.server.luau`.
+		local whole = name:gsub("%.luau?$", "")
+		if whole ~= bare and parent:FindFirstChild(whole) then bare = whole end
 		local script, scripts = nil, 0
 		for _, child in ipairs(parent:GetChildren()) do
 			if child.Name == bare and isScript(child) then
@@ -482,7 +521,7 @@ local function findChild(parent: Instance, name: string): (Instance?, string?)
 		end
 		if scripts > 1 then
 			return script, string.format("%q names %d scripts in %s",
-				name, scripts, instancePath(parent), bare)
+				name, scripts, containerPath(parent), bare)
 		end
 		return script
 	end
@@ -509,7 +548,7 @@ local function findChild(parent: Instance, name: string): (Instance?, string?)
 	end
 	if count > 1 then
 		return exact, string.format("%q names %d siblings in %s",
-			name, count, instancePath(parent))
+			name, count, containerPath(parent))
 	end
 	return exact
 end
@@ -622,7 +661,7 @@ function Fs.resolve(base: Instance, path: string?): (Instance?, string?, string?
 				end
 			end
 			if not child then
-				return nil, string.format("no child named %q in %s", seg, instancePath(current))
+				return nil, string.format("no child named %q in %s", seg, containerPath(current))
 			end
 			current = child
 		end
@@ -679,11 +718,25 @@ end
 -- extension kept in the Name. `Main` is a script and wants `.luau` added;
 -- `README.md` is a file and already has its suffix.
 --
--- The test is safe because classFor STRIPS script suffixes on the way in:
--- nothing here is ever named `Main.luau`, so a dot that survived into a Name
--- came from a file that was not a script in the first place.
+-- By the ending, and only the ones text files have: `Util.spec`, `Button.story`
+-- and `Module 2.0` are scripts whose names have a dot in them, and taking those
+-- for files hid them from `*.luau`. `Main.luau.old` is a file whatever its ending.
+-- classFor strips the script suffixes on the way in, so nothing here is ever
+-- named `Main.luau`.
+local FILE_EXTENSIONS: { [string]: boolean } = {}
+for extension in ([[
+	md markdown txt rst adoc json json5 jsonc jsonl toml yaml yml lock csv tsv xml html htm svg css scss
+	js mjs cjs jsx ts tsx py rb go rs c h cpp hpp cs java kt swift php sh bash bat ps1 sql graphql proto
+	ini cfg conf env properties rbxlx rbxmx rbxl rbxm patch diff log out err tmp bak orig swp
+]]):gmatch("%S+") do
+	FILE_EXTENSIONS[extension] = true
+end
+
 function Fs.carriesExtension(name: string): boolean
-	return name:find("%.[^./]+$") ~= nil and not name:match("%.luau?$")
+	local extension = name:match("%.([^./]+)$")
+	return extension ~= nil and extension ~= "luau" and extension ~= "lua"
+		and (name:sub(1, 1) == "." or FILE_EXTENSIONS[extension:lower()] == true
+			or name:find("%.luau?%.") ~= nil)
 end
 
 -- What `ls` shows for an instance. Scripts get a `.luau` so a model reads them
@@ -701,9 +754,12 @@ end
 -- but `.lua` is what half the ecosystem writes and resolve already accepts it,
 -- so `--include=*.lua` returning nothing was the harness disagreeing with
 -- itself: `cat Main.lua` worked, `grep --include=*.lua` found no such file.
+-- `notes.md` is a script only because text has nowhere else to go, so it has the
+-- one name.
 function Fs.matchesName(inst: Instance, matches: (string) -> boolean): boolean
 	return matches(inst.Name)
-		or (isScript(inst) and (matches(inst.Name .. ".luau") or matches(inst.Name .. ".lua")))
+		or (isScript(inst) and not Fs.carriesExtension(inst.Name)
+			and (matches(inst.Name .. ".luau") or matches(inst.Name .. ".lua")))
 end
 
 -- Split a path into parent and leaf; nil parent means "relative to the base".
