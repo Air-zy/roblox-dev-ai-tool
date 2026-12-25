@@ -1778,18 +1778,37 @@ HANDLERS.wc = function(self, argv, stdin)
 	return table.concat(out, "\n")
 end
 
+-- Globs over the whole name, any number of them: --include=*.{lua,txt} is two.
+local function nameFilter(globs: { string }?): ((string) -> boolean)?
+	if not globs then return nil end
+	local each = {}
+	for index, glob in ipairs(globs) do
+		each[index] = nameMatcher(glob, { exact = true, caseSensitive = true })
+	end
+	return function(name)
+		for _, matches in ipairs(each) do
+			if matches(name) then return true end
+		end
+		return false
+	end
+end
+
 HANDLERS.tree = function(self, argv)
 	local flags, values, operands = parse(argv)
 	local target, depth = takeCount(operands)
 	if #operands > (depth ~= nil and 2 or 1) then return fail("tree", "takes one root; use a for loop to draw several trees") end
 	depth = numberOf(values, "-L") or depth
+	-- tree's own `a|b` is two patterns.
+	local function patterns(flag: string): { string }?
+		return values[flag] and table.concat(values[flag], "|"):split("|")
+	end
 	local s, err, cut = self:tree(target, depth, {
 		dirsOnly = flags["-d"],
 		fullPath = flags["-f"],
 		classify = flags["-F"],
 		dirsFirst = flags["--dirsfirst"],
-		include = valueOf(values, "-P"),
-		exclude = valueOf(values, "-I"),
+		include = nameFilter(patterns("-P")),
+		exclude = nameFilter(patterns("-I")),
 	})
 	if not s then
 		return fail("tree", err)
@@ -2324,8 +2343,9 @@ HANDLERS.find = function(self, argv)
 	if #roots == 0 then
 		roots = { "." }
 	end
+	local acting = deleting or exec ~= nil
 	for _, where in ipairs(roots) do
-		local batch, err = self:find(where, test, { minDepth = minDepth, maxDepth = maxDepth })
+		local batch, err = self:find(where, test, { minDepth = minDepth, maxDepth = maxDepth, all = acting })
 		if not batch then
 			return fail("find", err)
 		end
@@ -2335,7 +2355,7 @@ HANDLERS.find = function(self, argv)
 				seen[inst] = true
 				-- Capped across the whole command, not per root: N roots must not
 				-- buy N times the ceiling every other search is held to.
-				if #found >= MAX_LIST and not self.toFile then
+				if #found >= MAX_LIST and not (self.toFile or acting) then
 					skipped += 1
 				else
 					found[#found + 1] = inst
@@ -2363,7 +2383,7 @@ HANDLERS.find = function(self, argv)
 		--
 		-- Depths are measured once. instancePath walks to the root building a
 		-- string, and calling it from inside the comparator did that twice per
-		-- comparison — O(n log n) walks to order at most MAX_LIST entries. Real
+		-- comparison — O(n log n) walks to order the entries. Real
 		-- depth rather than path length, too: length was a proxy that a long name
 		-- beside a deep path could invert, and the one thing this ordering has to
 		-- guarantee is that a child is never left behind its destroyed parent.
@@ -2381,7 +2401,9 @@ HANDLERS.find = function(self, argv)
 		end)
 		local removed: { string } = {}
 		local refused = false
+		local breathe = Fs.breather()
 		for _, inst in ipairs(found) do
+			breathe()
 			if inst.Parent and claims(inst, "delete") then
 				local path = instancePath(inst)
 				-- find(1) unlinks a directory with rmdir, which refuses a non-empty
@@ -2408,6 +2430,11 @@ HANDLERS.find = function(self, argv)
 		end
 		if refused then
 			return fail("find", table.concat(removed, "\n"))
+		end
+		if #removed > MAX_LIST then
+			local more = #removed - MAX_LIST
+			removed = table.move(removed, 1, MAX_LIST, 1, {})
+			removed[#removed + 1] = string.format("… and %d more", more)
 		end
 		return announce(removed)
 	end
@@ -2457,7 +2484,9 @@ HANDLERS.find = function(self, argv)
 				runs[#runs + 1] = expand(exec.command, { path })
 			end
 		end
+		local breathe = Fs.breather()
 		for _, one in ipairs(runs) do
+			breathe()
 			local output, ok = runCommand(self, one, nil)
 			if not ok and failed then
 				-- Stopped at the first real failure, the way a pipeline is, and for
@@ -2470,16 +2499,15 @@ HANDLERS.find = function(self, argv)
 			if not missText then pieces[#pieces + 1] = written(one, output) end
 		end
 		failed, unmatched, missText, trailer = false, false, false, outerTrailer
-		if skipped > 0 then
-			note(string.format("… %d more matches not run (narrow the path or the pattern)",
-				skipped))
-		end
 		return table.concat(pieces)
 	end
 
+	-- The path and nothing after it: every line is some other command's operand.
 	local lines: { string } = {}
+	local breathe = Fs.breather()
 	for _, inst in ipairs(found) do
-		lines[#lines + 1] = instancePath(inst) .. "  [" .. inst.ClassName .. "]"
+		breathe()
+		lines[#lines + 1] = instancePath(inst)
 	end
 	if skipped > 0 then
 		-- A note, not a result row: `find / -name '*.luau' | wc -l` counts files.
@@ -2789,8 +2817,24 @@ end
 -- separators. The path is printed once for the reason ripgrep does it: DataModel
 -- paths are deep, a 40-hit grep across 6 scripts spends ~430 characters on paths
 -- this way against ~1800 flat, and a tool result is re-sent every remaining turn.
-local function formatHits(hits: { any }, showPath: boolean, showLines: boolean, gapped: boolean): string
+--
+-- `flat` is for a pipe, a $( ) or a file, where the reader is a command: grep's
+-- own `path:N:text`, one row a match, so `wc -l` and `cut -d: -f1` are right.
+local function formatHits(hits: { any }, showPath: boolean, showLines: boolean, gapped: boolean, flat: boolean?): string
 	local out: { string } = {}
+	if flat then
+		local previous: any = nil
+		for _, hit in ipairs(hits) do
+			if gapped and previous and (hit.path ~= previous.path or hit.line > previous.line + 1) then
+				out[#out + 1] = "--"
+			end
+			local mark = hit.match and ":" or "-"
+			out[#out + 1] = (showPath and hit.path .. mark or "")
+				.. (showLines and hit.line .. mark or "") .. hit.text
+			previous = hit
+		end
+		return endLines(out)
+	end
 	local currentPath: string? = nil
 	local previousLine: number? = nil
 	local indent = showPath and "  " or ""
@@ -2974,21 +3018,7 @@ HANDLERS.grep = function(self, argv, stdin)
 			or miss("no matches")
 	end
 
-	-- Globs over the whole name, any number of them: --include=*.{lua,txt} is two.
-	local function named(globs: { string }?): ((string) -> boolean)?
-		if not globs then return nil end
-		local each = {}
-		for index, glob in ipairs(globs) do
-			each[index] = nameMatcher(glob, { exact = true, caseSensitive = true })
-		end
-		return function(name)
-			for _, matches in ipairs(each) do
-				if matches(name) then return true end
-			end
-			return false
-		end
-	end
-	local scope = { include = named(values["--include"]), exclude = named(values["--exclude"]) }
+	local scope = { include = nameFilter(values["--include"]), exclude = nameFilter(values["--exclude"]) }
 	local hits, err = self:grep(programs, path, opts, scope)
 	if not hits then
 		-- -s is grep's "suppress messages about unreadable files". A path that
@@ -3006,21 +3036,33 @@ HANDLERS.grep = function(self, argv, stdin)
 		end
 		return ""
 	end
+	-- -l and -L go by the per-file counts, as -c does: the hit list stops at
+	-- MAX_RESULTS lines, and one file can use those up.
+	local withMatch: { [string]: boolean } = {}
+	local matching: { string } = {}
+	for _, entry in ipairs((hits :: any).counts or {}) do
+		if not withMatch[entry.path] then
+			withMatch[entry.path] = true
+			matching[#matching + 1] = entry.path
+		end
+	end
+	local function listed(paths: { string }): string
+		local more = #paths - MAX_LIST
+		if more > 0 and not self.toFile then
+			note(string.format("… %d more files (narrow the path or the pattern)", more))
+			paths = table.move(paths, 1, MAX_LIST, 1, {})
+		end
+		return table.concat(paths, "\n")
+	end
 	if flags["-L"] then
 		-- Files WITHOUT a match, which cannot be read off the hit list, it only
 		-- knows about files that had one. The scope has to be walked again to
 		-- know what was searched and came back empty.
-		local withMatch: { [string]: boolean } = {}
-		for _, hit in ipairs(hits) do
-			if hit.match then
-				withMatch[hit.path] = true
-			end
-		end
 		local out: { string } = {}
 		for _, instPath in ipairs((hits :: any).searched or {}) do
 			if not withMatch[instPath] then out[#out + 1] = instPath end
 		end
-		return table.concat(out, "\n")
+		return listed(out)
 	end
 
 	if #hits == 0 then
@@ -3080,15 +3122,7 @@ HANDLERS.grep = function(self, argv, stdin)
 		return table.concat(out, "\n")
 	end
 	if flags["-l"] then
-		local seen: { [string]: boolean } = {}
-		local paths: { string } = {}
-		for _, hit in ipairs(hits) do
-			if hit.match and not seen[hit.path] then
-				seen[hit.path] = true
-				paths[#paths + 1] = hit.path
-			end
-		end
-		return table.concat(paths, "\n")
+		return listed(matching)
 	end
 
 	-- One named file is grep's simplest form and GNU prints the bare matching
@@ -3102,8 +3136,9 @@ HANDLERS.grep = function(self, argv, stdin)
 	local only = type(path) ~= "table" and path ~= nil and self:resolve(path) or nil
 	local single = only ~= nil and getSource(only) ~= nil
 	local showPath = flags["-H"] == true or (not flags["-h"] and not single)
-	local body = formatHits(hits, showPath, flags["-n"] == true or not single,
-		before + after > 0)
+	local flat = self.toFile == true
+	local body = formatHits(hits, showPath, flags["-n"] == true or not (single or flat),
+		before + after > 0, flat)
 	local skipped = (hits :: any).skipped
 	if skipped then
 		-- A note, not a match: `grep -rn X . | wc -l` used to answer 101 for a
@@ -6692,7 +6727,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		  why = "--include=*.lua filters the same scripts as *.luau" },
 		{ line = "grep -rl beta . --exclude=*.lua", want = "no matches",
 		  why = "--exclude=*.lua excludes them too" },
-		{ line = "find . -name Sample", want = "/Sample  [ModuleScript]",
+		{ line = "find . -name Sample", want = "/Sample",
 		  why = "find -name matches the real name" },
 		-- -name is a GLOB, so a wildcard-free pattern is the whole name. It used
 		-- to be a case-insensitive substring, which quietly returned more than was
@@ -6701,10 +6736,10 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		  why = "-name is not a substring search" },
 		{ line = "find . -name sample", want = "no matches",
 		  why = "-name is case-sensitive" },
-		{ line = "find . -iname sample", want = "/Sample  [ModuleScript]",
+		{ line = "find . -iname sample", want = "/Sample",
 		  why = "-iname is the case-insensitive one, and now the only one" },
 		-- The bare form is this harness's own shorthand and stays forgiving.
-		{ line = "find ample", want = "/Sample  [ModuleScript]",
+		{ line = "find ample", want = "/Sample",
 		  why = "`find <pattern>` is still a loose substring search" },
 
 		-- A miss is PROSE, and prose is not data. `no matches` used to flow down

@@ -177,11 +177,7 @@ function Terminal:cat(path: string?): (string?, string?, string?)
 		-- wrong returns a plausible block from the wrong part of the file.
 		--
 		-- Returned as a THIRD value rather than glued to the text. The shell hands
-		-- it to `note()`, which keeps it out of a pipe's data while still printing
-		-- it: `cat big.luau | wc -l` now answers 1000 and says underneath that the
-		-- file has 3182 lines. Appended, it was counted as a line — and stripping
-		-- it instead would have hidden the truncation altogether, which is worse
-		-- than mis-counting it by one.
+		-- it to `note()`, which keeps it out of the data while still printing it.
 		return table.concat(lines, "\n", 1, MAX_CAT_LINES), nil, string.format(
 			"… TRUNCATED: %d of %d lines shown. Page the rest with " ..
 			"`sed -n '%d,%dp' %s`, or grep for what you need.",
@@ -303,7 +299,9 @@ end
 --
 -- Returns INSTANCES rather than formatted lines, so -delete has something to
 -- destroy and -print can choose its own format.
-export type FindOpts = { minDepth: number?, maxDepth: number? }
+-- `all` lifts the cap, for -delete and -exec: a search that acts on what it finds
+-- must not stop at the hundredth.
+export type FindOpts = { minDepth: number?, maxDepth: number?, all: boolean? }
 
 function Terminal:find(path: string?, test: (Instance) -> boolean, opts: FindOpts?): ({ Instance }?, string?)
 	local target, err = self:resolve(path)
@@ -319,7 +317,7 @@ function Terminal:find(path: string?, test: (Instance) -> boolean, opts: FindOpt
 	local results: { Instance } = {}
 	local skipped = 0
 	local function keep(inst: Instance)
-		if #results >= MAX_RESULTS and not self.toFile then
+		if #results >= MAX_RESULTS and not (self.toFile or o.all) then
 			skipped += 1
 		else
 			results[#results + 1] = inst
@@ -450,11 +448,11 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 					limit = math.min(budget, o.limit or math.huge),
 				})
 				budget -= taken
-				skipped += refused
 				-- -m is the only cap that belongs in a count: it is grep's own, and
 				-- it legitimately stops at N per file. `budget` is this harness's
 				-- output cap and has no business changing a number.
 				local total = math.min(taken + refused, o.limit or math.huge)
+				skipped += total - taken
 				if total > 0 then
 					local instPath = instancePath(inst)
 					counts[#counts + 1] = { path = instPath, n = total }
@@ -491,8 +489,8 @@ export type TreeOpts = {
 	fullPath: boolean?,   -- -f: print each entry's whole path
 	classify: boolean?,   -- -F: "/" for containers, "*" for a script that will run
 	dirsFirst: boolean?,  -- --dirsfirst
-	include: string?,     -- -P: only entries matching this glob
-	exclude: string?,     -- -I: skip entries matching this glob
+	include: ((string) -> boolean)?, -- -P: only entries with this name, and what holds them
+	exclude: ((string) -> boolean)?, -- -I: skip entries with this name
 }
 
 function Terminal:tree(path: string?, depth: number?, opts: TreeOpts?): (string?, string?)
@@ -507,13 +505,31 @@ function Terminal:tree(path: string?, depth: number?, opts: TreeOpts?): (string?
 	local maxDepth = depth or math.huge
 	local skipped = 0
 	local o = opts or {}
-	-- -P filters what is PRINTED, not what is descended into: a matching entry
-	-- three levels down is unreachable if the branches above it are pruned.
-	local include = o.include and Fs.nameMatcher(o.include) or nil
-	local exclude = o.exclude and Fs.nameMatcher(o.exclude) or nil
-
 	local lines = {}
 	local breathe = Fs.breather()
+	-- Under -P a container is shown for what it holds: a matching script three
+	-- levels down is unreachable if the branches above it are left out. GNU shows
+	-- the empty ones too, but here nearly every instance is a container.
+	local known: { [Instance]: boolean } = {}
+	local function kept(inst: Instance, d: number): boolean
+		if known[inst] ~= nil then return known[inst] end
+		breathe()
+		local answer = not (o.dirsOnly and isScript(inst))
+			and not (o.exclude and Fs.matchesName(inst, o.exclude))
+		if answer and o.include and not Fs.matchesName(inst, o.include) then
+			answer = false
+			if d < maxDepth then
+				for _, below in ipairs(inst:GetChildren()) do
+					if kept(below, d + 1) then
+						answer = true
+						break
+					end
+				end
+			end
+		end
+		known[inst] = answer
+		return answer
+	end
 	local function walk(inst: Instance, prefix: string, d: number)
 		if d > maxDepth then return end
 		breathe()
@@ -530,11 +546,7 @@ function Terminal:tree(path: string?, depth: number?, opts: TreeOpts?): (string?
 		end
 		local shown = {}
 		for _, child in ipairs(children) do
-			local name = Fs.displayName(child)
-			local keep = not (o.dirsOnly and isScript(child))
-				and not (include and not include(name))
-				and not (exclude and exclude(name))
-			if keep then
+			if kept(child, d) then
 				shown[#shown + 1] = child
 			end
 		end

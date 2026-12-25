@@ -55,7 +55,7 @@ end
 local function emit(parts: { any }, fd: number, value: string, budget: any)
 	if value == "" then return end
 	budget.bytes += #value
-	if budget.bytes > 4000000 then error("shell output exceeds 4000000 bytes", 0) end
+	if budget.bytes > budget.limit then error(string.format("shell output exceeds %d bytes", budget.limit), 0) end
 	parts[#parts + 1] = { fd = fd, text = value }
 end
 
@@ -142,7 +142,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 	context.diagnostics = {}
 	context.capture = function(source, toFile)
 		local child = fork(terminal)
-		child.toFile = toFile or child.toFile
+		child.toFile = true
 		if not toFile then child.shellState.options.errexit = nil end -- $( ) only, outside POSIX mode
 		local captured = execute(Syntax.parse(source), child, api, budget, { text = "", at = 1 }, depth + 1, guard > 0)
 		context.captureStatus = captured.code
@@ -643,9 +643,11 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			-- data is going into a FILE instead: `cat big.luau > copy.luau` was
 			-- writing a copy 1000 lines long, with exit 0 and the truncation note on
 			-- a stderr that no file ever sees. Decided per STATEMENT, from the last
-			-- stage, because that is the stage holding the redirect and a pipeline
-			-- feeding it has to pass the whole file through: `cat big.luau | grep x >
-			-- hits.luau` means all of big.luau, not its first 1000 lines.
+			-- stage, because that is the stage holding the redirect.
+			--
+			-- A pipe and a $( ) are read by a command, not by the model, so they are
+			-- uncapped as well (below, and in capture): `find . | while read f` ran on
+			-- the first 100 files.
 			--
 			-- On the terminal because fork() clones it, so every stage, loop body and
 			-- called function inherits it, and Runtime.run clears it, so an error
@@ -661,8 +663,13 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			local inputStream, failing = stream, 0
 			for index, stage in ipairs(statement.stages) do
 				if #statement.stages > 1 then
-					local child = fork(terminal)
-					last = contained(execute({ { joiner = ";", stages = { stage } } }, child, api, budget, inputStream, depth + 1, guard > 0))
+					local child, piped = fork(terminal), index < #statement.stages
+					child.toFile = child.toFile or piped
+					-- Bytes on their way down a pipe are not output yet, so they have an
+					-- allowance of their own: `tree / | head` is a short answer.
+					local share = piped and { steps = budget.steps, bytes = 0, limit = 40000000 } or budget
+					last = contained(execute({ { joiner = ";", stages = { stage } } }, child, api, share, inputStream, depth + 1, guard > 0))
+					budget.steps = share.steps
 				else last = runNode(stage, inputStream) end
 				if last.code ~= 0 then failing = last.code end
 				if index < #statement.stages then
@@ -709,7 +716,7 @@ function Runtime.run(terminal: any, line: string?, api: any): (string, number)
 	local state = terminal.shellState
 	local options, files = state.options, terminal.files
 	state.options = {}
-	local ran, answer = pcall(execute, ast, terminal, api, { steps = 10000, bytes = 0 },
+	local ran, answer = pcall(execute, ast, terminal, api, { steps = 10000, bytes = 0, limit = 4000000 },
 		{ text = "", at = 1 }, 0, false)
 	state.options, terminal.files = options, files
 	if not ran then terminal.shellState.status = 2; return "bash: " .. tostring(answer), 2 end

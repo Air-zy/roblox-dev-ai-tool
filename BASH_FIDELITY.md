@@ -94,7 +94,7 @@ table is pinned by a test — see **Verification**.
 
 ## 3. Lies — divergences that can produce a wrong answer silently
 
-Six remain. The first two are the same root cause.
+Five remain. The first two are the same root cause.
 
 The list was longer. A 20-area conformance pass run **first-hand through the
 `bash` tool inside Studio** found ten more that a CLI
@@ -176,12 +176,7 @@ The regex engine backtracks, so `[[ abcd =~ ab|abcd ]]` leaves `ab` in
 `BASH_REMATCH` where POSIX has `abcd`; `grep -o` and `sed s///` are the same.
 Whether a line matches is unaffected.
 
-### 3.5 `tree -P` and `-I` match part of a name
-
-Without a wildcard, `tree -I Test` hides every name containing the text, in either
-case, where GNU wants the whole name. `a|b` is not read as two patterns.
-
-### 3.6 `$@` in two corners
+### 3.5 `$@` in two corners
 
 With no arguments `"${@:+x}"` is no word in bash and an empty one here. Under a
 custom `IFS`, an unquoted `$@` inside another expansion, `${x:-$@}`, is split
@@ -233,6 +228,12 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `head`, `tail`, `sort`, `uniq`, `shuf`, `cut`, `sed` and `grep` dropped a last line that was empty, into files too | every line carries its own newline |
 | `cat -n f; echo x` glued `x` to the last line; `find -exec cat` put a blank line between files, `find -exec grep` a "no matches" | output is the command's bytes and nothing else |
 | `while read f; do grep x "$f"; done` stopped after one file: `grep`, `cat`, `sed` and the rest used up the loop's input even when given a file | only a command that read it does |
+| `find` printed `  [ModuleScript]` after each path, so `find \| while read f` and `$(find …)` named files that do not exist | the path alone |
+| A pipe or `$( )` was fed the capped output: `find . \| wc -l` was at most 100, and a loop over it ran on the first 100 files | caps apply to what the model reads (§5) |
+| `find -delete` and `-exec` acted on the first 100 matches | on all of them |
+| `grep -rl` listed only the files the first 100 matching lines came from, and `-L` listed the rest as having no match | both go by the per-file counts |
+| `grep` over several files sent its path headers down a pipe, so `grep -rn x . \| wc -l` counted them | `path:N:text` into a pipe, a `$( )` or a file |
+| `tree -I Test` hid every name containing `Test`, `a\|b` was one pattern, and `-P` showed only top-level matches | whole names, two patterns, and the containers on the way to a match |
 | `grep --include=Main.luau` also matched `MyMain.luau`, in any case, and only the last `--include` counted | the whole name, any number of them |
 | `tr -cd '[:print:]'` deleted everything and `[:blank:]` was read as letters; `tr -s a b` took `b` for a file | both classes, and two sets with `-s` |
 | `cat -n x y` numbered each file from 1 | one stream |
@@ -290,7 +291,10 @@ Correct calls, listed so they are not mistaken for the section above.
   `N:line`, rather than GNU's `path:line` per line. DataModel paths are deep: a
   40-hit grep over 6 scripts spends ~430 characters on paths this way against
   ~1800 flat, and a tool result is re-sent every remaining turn. **One** named
-  file gets GNU's bare line, with `-n` and `-H` meaning what they do there.
+  file gets GNU's bare line, with `-n` and `-H` meaning what they do there. Into
+  a pipe, a `$( )` or a file it is GNU's `path:line` as well.
+- **`tree -P` leaves out containers with no match inside.** GNU shows them empty;
+  here nearly every instance is a container.
 - **A command-handler error exits 2 where GNU exits 1.** The shell keeps "found
   nothing" (1) and "the command failed" (2) apart on purpose — it is what lets
   `grep X f || echo miss` fall back while a genuine error still stops a `&&`
@@ -377,8 +381,8 @@ silently.
 | Limit | Value |
 |---|---|
 | Shell input | 1 MB per line |
-| Shell output | 4 MB per line |
-| Loop/step budget | 10 000 steps, yielding |
+| Shell output | 4 MB per line; 40 MB down each pipe |
+| Loop/step budget | 10 000 steps, yielding: a `while read` over about 3000 files. `find -exec` has no such limit |
 | Words from one expansion | 10 000 |
 | Bytes from one expansion | 1 MB |
 | Syntax and arithmetic nesting | 64 |
@@ -428,7 +432,9 @@ them.
 Every one of those caps answers a single question — what the *model* has to read
 — so when the output is not going to the model they come off. `> file` is that
 case: `cat big.luau > copy.luau` writes all 3182 lines, `ls > listing.luau` all
-105 rows, and the truncation note has nothing left to report. The decision is
+105 rows, and the truncation note has nothing left to report. A pipe and a `$( )`
+are read by a command, so they are the same: `find . | wc -l` counts every file.
+What the last stage prints is held only by the two wire caps above. For a file the decision is
 per statement, taken from the last stage (`ShellRuntime.runList`), so a pipeline
 ending in a file passes the whole file through it — `cat big.luau | grep x >
 hits.luau` searches 3182 lines, not 1000 — and it is inherited, so a loop body
@@ -652,7 +658,7 @@ seen, because plain `rm x` had it too. Two more criticals from the same pass —
 a substitution's stderr aborting the line, and `$((++i))` silently not
 incrementing — are fixed and pinned against real bash.
 
-**Six divergences remain open**, and the first two share one cause:
+**Five divergences remain open**, and the first two share one cause:
 
 - **§3.1** a handler returns one string plus a boolean, so a command with
   several operands must choose between reporting its data and reporting its
@@ -665,8 +671,7 @@ incrementing — are fixed and pinned against real bash.
 - **§3.3** `sort -V` agrees with GNU on ordinary version numbers, not on every
   mix of letters and punctuation.
 - **§3.4** `a|ab` matches `a`, not the longest branch.
-- **§3.5** `tree -P`/`-I` with no wildcard match part of a name.
-- **§3.6** `"${@:+x}"` with no arguments, and `${x:-$@}` under a custom `IFS`.
+- **§3.5** `"${@:+x}"` with no arguments, and `${x:-$@}` under a custom `IFS`.
 
 The security property worth stating separately, because it is not a fidelity
 question: **expansion output never re-enters the lexer.** An instance named

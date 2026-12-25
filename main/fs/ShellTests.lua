@@ -557,10 +557,44 @@ function Regression.run(Terminal, Shell)
 		for i = 1, 1200 do wide[i] = "l" .. i end
 		file("big.txt", table.concat(wide, "\n") .. "\n")
 		contains("cat big.txt", "TRUNCATED")
-		check("cat big.txt 2>/dev/null | wc -l", "1000")
+		check("cat big.txt | wc -l; x=$(cat big.txt); echo \"$x\" | wc -l", "1200\n1200")
 		check("cat big.txt > copy.txt; wc -l < copy.txt", "1200")
 		contains("cat big.txt | wc -l > n.txt; cat n.txt", "1200")
 		term:shell("rm big.txt copy.txt n.txt")
+
+		-- The same for find, ls and grep, whose cap is 100 rows, and for what find
+		-- does to its results. A note says what a plain read left out.
+		term:shell("mkdir -p many; cd many")
+		local many = assert(term:resolve("."))
+		for i = 1, 120 do file("m" .. i, "hit\nhit\n", many) end
+		local here = term:shell("pwd")
+		contains("find . -type f", "20 more matches")
+		contains("grep -rl hit .", "20 more files")
+		check("find . -name m7", here .. "/m7")
+		check("find . -type f | wc -l; ls | wc -l; grep -rl hit . | wc -l; grep -rL no . | wc -l", "120\n120\n120\n120")
+		check("grep -rn hit . | wc -l; grep -rh hit . | sort | uniq -c", "240\n 240 hit")
+		check("n=0; for f in $(find . -type f); do n=$((n+1)); done; echo $n", "120")
+		check('find . -type f | while read -r f; do grep -c hit "$f"; done | sort -u', "2")
+		check("find . -type f -exec echo x \\; | wc -l", "120")
+		check("find . -type f -delete 2>/dev/null; find . -type f | wc -l", "0")
+
+		-- grep over several files heads each with its path for a reader, and is
+		-- grep's own path:N:text for a command.
+		term:shell("printf 'a\\nb\\nc\\nd\\n' > x.luau; printf 'a\\n' > y.luau")
+		check("grep -n a x.luau y.luau", here .. "/x\n  1:a\n\n" .. here .. "/y\n  1:a")
+		check("grep -n a x.luau y.luau | cat", here .. "/x:1:a\n" .. here .. "/y:1:a")
+		check("grep a x.luau y.luau | cut -d: -f2", "a\na")
+		check("grep -m1 '[ab]' x.luau", "a")
+		check("grep -n -A1 '[ad]' x.luau y.luau > o.txt; cat o.txt",
+			here .. "/x:1:a\n" .. here .. "/x-2-b\n--\n" .. here .. "/x:4:d\n--\n" .. here .. "/y:1:a\n")
+
+		-- tree's filters are the whole name, `a|b` is two, and -P keeps the way there.
+		term:shell("mkdir -p t/Test t/sub/deep; touch t/sub/TestRunner.luau t/sub/deep/Inner.luau t/Main.luau")
+		contains("tree -I Test t", "TestRunner")
+		check("tree -I Test t | grep -c 'Test '; tree -I 'Test|sub' t | grep -c luau", "0\n1")
+		contains("tree -P Inner t", "Inner")
+		check("tree -P 'Inner.luau|Main*' t | grep -c luau; tree -P inner t | grep -c luau", "2\n0")
+		term:shell("cd ..; rm -r many")
 		return count
 	end)
 	fixture:Destroy()
