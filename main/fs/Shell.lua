@@ -3989,8 +3989,8 @@ end
 --
 -- Returns the lines to print, and the status `q` gave, which quits sed entirely
 -- rather than just the file it fired in. Raises what stops it: nothing is written.
-local MAX_SED_SECONDS = 20
-local MAX_SED_SPACE = 30000000
+local MAX_SED_SECONDS = 10
+local MAX_SED_SPACE = 10000000
 
 local function applySed(commands: { SedCommand }, lines: { string }, quiet: boolean,
 	delimiter: string): ({ string }, number?)

@@ -503,7 +503,7 @@ function Regression.run(Terminal, Shell)
 			"K\nv\nk\nv\nK\nm\nv\nm\nin")
 		check("sed -s '$!N;s/\\n/+/;x;G' s1.txt s2.txt; sed -i -z 's/K\\nv/one/' s1.txt 2>/dev/null; cat s1.txt; sed -i 1q s1.txt s2.txt 2>/dev/null; cat s2.txt; rm s1.txt s2.txt s1.txt.bak 2>/dev/null",
 			"\nK+v\n\nm\none\nm")
-		contains("echo a | sed ':a;s/a/aa/;ta'", "check the loop")
+		contains("echo a | sed ':a;G;h;ba'", "check the loop")
 		contains("echo a | sed 'bx'", "no label :x")
 		contains("echo a | sed '1{p'", "{ without a }")
 		contains("echo a | sed 's//x/'", "there is none yet")

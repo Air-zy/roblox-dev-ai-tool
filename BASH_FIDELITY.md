@@ -89,7 +89,7 @@ table is pinned by a test — see **Verification**.
 | `test`/`[` | `]` required; `!` chains; `-eq` on a non-number is an error, not a false — as bash has it. |
 | `cd` | Silent. `PWD` and `OLDPWD` are ordinary exported variables it maintains; `cd -` reads `$OLDPWD` and prints where it landed. |
 | `find` | `-delete` and `-exec` bind to the `-o` branch they were written in, and the first matching branch claims the node. `-delete` unlinks and refuses a non-empty directory, as `rmdir` does. |
-| `sed` | GNU's, with `-n -E -i[.bak] -s -z -e`: `s y d D p P n N g G h H x a i c r = q Q`, `{ }`, labels with `b t T`, `!`, `0,/x/`, `/x/I`, `\,x,`, `1~2`, `/x/,+3`, `//` for the last pattern, `\U \L \u \l \E` and `\x27`. A script that never ends is stopped after 20 seconds, before anything is written. |
+| `sed` | GNU's, with `-n -E -i[.bak] -s -z -e`: `s y d D p P n N g G h H x a i c r = q Q`, `{ }`, labels with `b t T`, `!`, `0,/x/`, `/x/I`, `\,x,`, `1~2`, `/x/,+3`, `//` for the last pattern, `\U \L \u \l \E` and `\x27`. A script that never ends is stopped after 10 seconds, before anything is written. |
 | `seq` | GNU decimal inference, `first + i*step` (never an accumulator), `-w` pads after the sign. |
 | `xargs` | `-0 -d -n -L -I -r -t -a -P`, its own quoting rules, and its statuses: 123 when a run failed, 124 after a 255, 127 when there is no such command. What it starts reads nothing. `-P` is accepted and runs them one at a time. |
 | `tee` | `-a`; `/dev/stdout` and `/dev/stderr` as targets, here and after `>`. |
