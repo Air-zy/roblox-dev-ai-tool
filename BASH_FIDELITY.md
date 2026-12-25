@@ -94,7 +94,7 @@ table is pinned by a test — see **Verification**.
 
 ## 3. Lies — divergences that can produce a wrong answer silently
 
-Five remain. The first two are the same root cause.
+Five remain.
 
 The list was longer. A 20-area conformance pass run **first-hand through the
 `bash` tool inside Studio** found ten more that a CLI
@@ -105,45 +105,20 @@ re-filed: it reported `$((-2**2))` as 4 where bash gives -4. Bash gives **4** �
 unary minus binds tighter than `**` there, unlike ksh93 and Python — so the
 implementation is correct and the differential vector covering it is right.
 
-### 3.1 A partially-failing command cannot report data and an error at once
-
-This is the live one, and it has two faces because two handlers chose opposite
-halves of an impossible pair.
+### 3.1 One command's errors come after its output
 
 ```
-cat alpha.luau missing        prints the file, then "cat: no child named …",
-                              exits 0.  GNU cat: exits 1.
-cat alpha.luau missing 2>/dev/null | wc -c   →  58
+cat a missing b 2>&1    prints a, b, then the error.  GNU: a, the error, b.
 ```
 
-The error survives `2>/dev/null` and is counted by `wc`, which means it is on
-**stdout, as data** — the §3.1 of the old write-up, reopened in the one place
-that was left alone when it was closed everywhere else.
+A handler returns its output and its complaints as two whole strings, so the two
+streams of a *single* command concatenate rather than interleave. It shows only
+when both go to the same place. Ordering is correct *between* commands,
+statements, loop iterations and pipeline stages — the runtime carries
+`{fd, text}` chunks. Marked `ponytail:` in `ShellRuntime.simple`.
 
-```
-head -2 alpha.luau missing    prints ONLY the error, exits 2.
-                              GNU head: prints the good file, error on stderr, exits 1.
-```
-
-Here the status is honest and the data is gone instead.
-
-**Cause.** A handler returns one string plus a boolean. `fail()` means "this
-errored and its entire output is the message", which is what `runtimeApi`
-converts to an fd-2 chunk. There is no way for a handler to say *"here are 30
-good bytes on fd 1, and also this error on fd 2, and exit 1"*, so a handler with
-several operands must pick: keep the data and lie about the status (`cat`), or
-keep the status and drop the data (`head`).
-
-**Same cause, smaller face:** within a *single* command, stdout and stderr
-concatenate rather than interleave, because the handler returns each stream
-whole. Ordering is correct *between* commands, statements, loop iterations and
-pipeline stages — the runtime carries `{fd, text}` chunks — and it stops being
-correct exactly at the handler boundary. Marked `ponytail:` in
-`ShellRuntime.simple`.
-
-**Upgrade path**, for both: handlers write chunks to a sink instead of returning
-a pair. The runtime side already models it; only the handlers and `fail()`
-have to move.
+**Upgrade path:** handlers write chunks to a sink instead of returning a pair.
+The runtime side already models it.
 
 ### 3.2 `wc -l` counts editor lines, not newline characters
 
@@ -228,6 +203,14 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `head`, `tail`, `sort`, `uniq`, `shuf`, `cut`, `sed` and `grep` dropped a last line that was empty, into files too | every line carries its own newline |
 | `cat -n f; echo x` glued `x` to the last line; `find -exec cat` put a blank line between files, `find -exec grep` a "no matches" | output is the command's bytes and nothing else |
 | `while read f; do grep x "$f"; done` stopped after one file: `grep`, `cat`, `sed` and the rest used up the loop's input even when given a file | only a command that read it does |
+| `cat a missing b` put the error in with the files' text and exited 0; `head` `tail` `wc` `cut` `sed` `grep` `ls` `stat` and `find` printed the error and nothing else | the rest is printed, the error is on stderr, the status is 2 |
+| `rm missing a` left `a`, and `touch` `mkdir` `rmdir` `cp` `mv` `chmod` and `sed -i` stopped at the bad name too | they carry on; `sed` stops at a container, as GNU does at a directory |
+| `find src lib -exec …` read `src` as a name pattern, and `find src -delete` was every name with `src` in it | paths, and so is any word with a `/` |
+| `find -exec` dropped what its commands said on stderr, a truncation notice included, and took its status from the last one | kept; 0 after `\;`, 1 after `+` if any failed |
+| `ls Folder a.luau` listed `a.luau` under `Folder:`, and `ls -S *.luau` sorted nothing | scripts first, sorted as one list |
+| `cat src/* > all.luau` wrote the folders' property listings into it | beside a script a container is `Is a directory` |
+| `wc -l folder a` answered for the folder alone, and `which a b` and `command -v a b` for the first | each is answered |
+| `grep -s` on a missing file exited 0; `grep -h` over several files numbered the lines | 2; the bare lines |
 | `find` printed `  [ModuleScript]` after each path, so `find \| while read f` and `$(find …)` named files that do not exist | the path alone |
 | A pipe or `$( )` was fed the capped output: `find . \| wc -l` was at most 100, and a loop over it ran on the first 100 files | caps apply to what the model reads (§5) |
 | `find -delete` and `-exec` acted on the first 100 matches | on all of them |
@@ -270,9 +253,10 @@ Correct calls, listed so they are not mistaken for the section above.
 - **`find -delete` together with `-exec` is refused.** GNU interleaves them in
   expression order; this find has one action pass per branch, and running half
   of what was written silently is worse than saying so.
-- **`find -exec` stops on a failing invocation**, the way a pipeline does,
-  because `fail()` means the output IS the message. `-execdir` and `-ok` are
-  refused and point at `-exec`.
+- **`find -exec` stops on an invocation that could not run at all**, a bad flag
+  or pattern, rather than repeat the message per file. A missing file named to
+  the command is only complained about. `-execdir` and `-ok` are refused and
+  point at `-exec`.
 - **`seq` refuses past 1000** rather than truncating — half a sequence is the
   wrong sequence, and the loop built from one quietly does the wrong number of
   things. `shuf -i` without `-n` refuses past 1000 for the same reason.
@@ -658,14 +642,11 @@ seen, because plain `rm x` had it too. Two more criticals from the same pass —
 a substitution's stderr aborting the line, and `$((++i))` silently not
 incrementing — are fixed and pinned against real bash.
 
-**Five divergences remain open**, and the first two share one cause:
+**Five divergences remain open**:
 
-- **§3.1** a handler returns one string plus a boolean, so a command with
-  several operands must choose between reporting its data and reporting its
-  status. `cat a missing` keeps the data and exits 0 with the error on stdout;
-  `head a missing` keeps the status and drops the data. The same limit is why
-  one command's two streams concatenate instead of interleaving. The upgrade
-  path is handlers writing chunks; the runtime already models it.
+- **§3.1** one command's output and errors concatenate instead of interleaving,
+  because a handler returns each whole. The upgrade path is handlers writing
+  chunks; the runtime already models it.
 - **§3.2** `wc -l` counts a final line with no newline. Deliberate — the
   editor's reading, and the one a model asking "how long is this file" wants.
 - **§3.3** `sort -V` agrees with GNU on ordinary version numbers, not on every

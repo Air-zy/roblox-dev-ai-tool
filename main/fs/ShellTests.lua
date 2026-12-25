@@ -509,6 +509,33 @@ function Regression.run(Terminal, Shell)
 		check("echo x | head -n 1 - pp.txt | head -n 1", "==> standard input <==")
 		contains("echo b | rm -", "not a regular file")
 		check("cat -n p.txt pp.txt | tail -n 1", "     3\tb")
+		-- One bad name out of several: the rest are still done, the message is on
+		-- stderr, and the status says something went wrong.
+		term:shell("mkdir box; printf 'b\\n' > q.txt")
+		check("cat p.txt no q.txt 2>/dev/null; echo $?", "a\nb\nb\n2")
+		check("cat no p.txt 2>/dev/null | wc -l; cat p.txt no 2>&1 >/dev/null | wc -l", "2\n1")
+		check("cat p.txt no 2>/dev/null && echo yes || echo no", "a\nb\nno")
+		check("cat box p.txt 2>/dev/null", "a\nb\n")
+		check("head -q -n 1 p.txt no q.txt 2>/dev/null; tail -n 1 no q.txt 2>/dev/null | tail -n 1", "a\nb\nb")
+		check("wc -l no box p.txt q.txt 2>/dev/null | tail -n 1", "3  total")
+		check("cut -c1 no q.txt 2>/dev/null; sed s/b/B/ no q.txt 2>/dev/null; stat -c %n no q.txt 2>/dev/null", "b\nB\nq.txt")
+		check("grep -h b no p.txt q.txt 2>/dev/null; echo $?; grep -q b no q.txt 2>/dev/null; echo $?; grep -s b no; echo $?",
+			"b\nb\n2\n0\n2")
+		check("touch t1 no/x t2 2>/dev/null; echo $?; rm no t1 t2 2>/dev/null; ls -d t1 t2 2>/dev/null; echo $?", "2\n2")
+		check("mkdir m1 no/x box m2 2>/dev/null; rmdir m1 no m2 2>/dev/null; ls -d m1 m2 2>/dev/null; echo $?", "2")
+		check("cp no q.txt box 2>/dev/null; mv no q.txt box 2>/dev/null; ls -R box q.txt 2>/dev/null | wc -l", "2")
+		check("printf 'b\\n' > q.txt; sed -i s/b/c/ no q.txt p.txt 2>/dev/null; cat q.txt p.txt", "c\na\nc\n")
+		check("sed -i s/c/d/ q.txt box p.txt 2>/dev/null; echo $?; cat q.txt p.txt", "2\nd\na\nc\n")
+		term:shell("printf 'a\\nb\\n' > p.txt")
+		check("find no q.txt -name 'q*' 2>/dev/null | wc -l; find no -name x 2>&1 | wc -l", "1\n1")
+		check("find . -name 'q.*' -exec cat no {} \\; 2>/dev/null; echo $?; find . -name 'q.*' -exec cat no {} + 2>/dev/null; echo $?",
+			"b\nd\n0\nb\nd\n1")
+		contains("find box -delete", "requires a pattern or a test")
+		-- ls names scripts before it looks in containers, sorted as one list.
+		check("ls box q.txt no p.txt 2>/dev/null", "p.txt\nq.txt\n\nbox:\nq.txt")
+		check("printf 'long line\\n' > q.txt; ls -S p.txt q.txt; which ls no.such cat 2>/dev/null; command -v ls cat",
+			"q.txt\np.txt\nls: shell builtin\ncat: shell builtin\nls\ncat")
+		term:shell("rm -r box q.txt")
 		-- --include is a glob over the whole name, and repeats.
 		check("grep -rl b . --include=p.txt | wc -l; grep -rl b . --include=P.txt | wc -l", "1\n0")
 		check("grep -rl b . --include='p.*' --include='pp*' | wc -l", "2")
@@ -557,6 +584,7 @@ function Regression.run(Terminal, Shell)
 		for i = 1, 1200 do wide[i] = "l" .. i end
 		file("big.txt", table.concat(wide, "\n") .. "\n")
 		contains("cat big.txt", "TRUNCATED")
+		contains("cat big.txt big.txt 2>/dev/null", "l1000\nl1\n")
 		check("cat big.txt | wc -l; x=$(cat big.txt); echo \"$x\" | wc -l", "1200\n1200")
 		check("cat big.txt > copy.txt; wc -l < copy.txt", "1200")
 		contains("cat big.txt | wc -l > n.txt; cat n.txt", "1200")

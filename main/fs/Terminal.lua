@@ -178,7 +178,7 @@ function Terminal:cat(path: string?): (string?, string?, string?)
 		--
 		-- Returned as a THIRD value rather than glued to the text. The shell hands
 		-- it to `note()`, which keeps it out of the data while still printing it.
-		return table.concat(lines, "\n", 1, MAX_CAT_LINES), nil, string.format(
+		return table.concat(lines, "\n", 1, MAX_CAT_LINES) .. "\n", nil, string.format(
 			"… TRUNCATED: %d of %d lines shown. Page the rest with " ..
 			"`sed -n '%d,%dp' %s`, or grep for what you need.",
 			MAX_CAT_LINES, #lines,

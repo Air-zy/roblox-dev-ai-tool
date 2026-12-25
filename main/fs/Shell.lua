@@ -360,6 +360,14 @@ local function fail(prefix: string, err: any): string
 	return prefix .. ": " .. tostring(err)
 end
 
+-- One operand of several went wrong. Said on stderr, with a failing status, while
+-- the command carries on with the rest, as every tool that takes a list of files
+-- does. fail() is for when there is nothing else to print.
+local complaints: { string } = {}
+local function complain(prefix: string, err: any)
+	complaints[#complaints + 1] = prefix .. ": " .. tostring(err)
+end
+
 -- Ran fine, found nothing. In bash that is exit 1 and an ERROR is exit 2, and
 -- keeping them apart is load-bearing in both directions at once: `grep X f ||
 -- echo miss` has to see a false status, and `grep X f | wc -l` has to still run
@@ -422,6 +430,13 @@ end
 -- IS the message. So awk returns its stdout, puts the error through note(), and
 -- sets this.
 local exitStatus: number? = nil
+
+-- Diagnostics are read by the model, so a list of them has the cap a listing has.
+local function firstOf(lines: { string }): string
+	local more = #lines - MAX_LIST
+	if more <= 0 then return table.concat(lines, "\n") end
+	return table.concat(lines, "\n", 1, MAX_LIST) .. string.format("\n… and %d more", more)
+end
 
 -- What a mutation DID is a diagnostic, not data. The POSIX equivalents are
 -- silent on success; this harness reports instead, because a transcript that
@@ -1232,6 +1247,32 @@ HANDLERS.ls = function(self, argv)
 	-- instance. It carries the instance down instead.
 	local breathe = Fs.breather()
 
+	-- Listed by name rather than looked inside. Scripts are files for plain ls, but
+	-- can also own a subtree: -R lists that, and a leaf script or an explicit -d
+	-- still lists the entry.
+	local function isEntry(inst: Instance): boolean
+		return flags["-d"] or isScript(inst) and (not flags["-R"] or #inst:GetChildren() == 0)
+	end
+
+	local function show(rows: { any }, header: boolean)
+		for _, row in ipairs(rows) do
+			breathe()
+			if hideEmpty and not header and #row.inst:GetChildren() == 0 then
+				hidden += 1
+			elseif budget <= 0 then
+				skipped += 1
+				-- Remember WHICH entry the cut started at. A bare "... 23 more"
+				-- reads as "the boring tail", naming the first casualty is what
+				-- turns it into "Workspace is missing", which is the difference
+				-- between a truncation you can reason about and one you cannot.
+				firstDropped = firstDropped or row.name
+			else
+				budget -= 1
+				out[#out + 1] = lsRow(row, flags)
+			end
+		end
+	end
+
 	local function listOne(path: string?, header: boolean, known: Instance?): string?
 		local inst, resolveErr = known, nil
 		if not inst then
@@ -1239,10 +1280,7 @@ HANDLERS.ls = function(self, argv)
 		end
 		if not inst then return resolveErr end
 		local children = inst:GetChildren()
-		-- Scripts are files for plain ls, but can also own a subtree. -R lists
-		-- that subtree; a leaf script and an explicit -d still list the entry.
-		local entryOnly = flags["-d"] or path ~= nil and isScript(inst)
-			and (not flags["-R"] or #children == 0)
+		local entryOnly = flags["-d"] or path ~= nil and isEntry(inst)
 		local rows, err
 		if entryOnly then rows = { { inst = inst, name = path or displayName(inst) } }
 		else
@@ -1261,22 +1299,7 @@ HANDLERS.ls = function(self, argv)
 			end
 			out[#out + 1] = (path or ".") .. ":"
 		end
-		for _, row in ipairs(rows) do
-			breathe()
-			if hideEmpty and not header and #row.inst:GetChildren() == 0 then
-				hidden += 1
-			elseif budget <= 0 then
-				skipped += 1
-				-- Remember WHICH entry the cut started at. A bare "... 23 more"
-				-- reads as "the boring tail", naming the first casualty is what
-				-- turns it into "Workspace is missing", which is the difference
-				-- between a truncation you can reason about and one you cannot.
-				firstDropped = firstDropped or row.name
-			else
-				budget -= 1
-				out[#out + 1] = lsRow(row, flags)
-			end
-		end
+		show(rows, header)
 		-- -R descends after listing, which is the order bash prints them in.
 		if flags["-R"] and not entryOnly then
 			for _, row in ipairs(rows) do
@@ -1307,9 +1330,25 @@ HANDLERS.ls = function(self, argv)
 		local walkErr = listOne(nil, false)
 		if walkErr then return fail("ls", walkErr) end
 	else
+		-- What is not looked inside comes first and is sorted as one list, as GNU
+		-- has it: a script named beside a folder read as being in it, and -S or -t
+		-- over `*.luau` sorted nothing.
+		local entries: { any }, containers: { any } = {}, {}
 		for _, path in ipairs(operands) do
-			local walkErr = listOne(path, #operands > 1)
-			if walkErr then return fail("ls", walkErr) end
+			local inst, resolveErr = self:resolve(path)
+			if not inst then
+				complain("ls", resolveErr)
+			else
+				local into = isEntry(inst) and entries or containers
+				into[#into + 1] = { inst = inst, name = path }
+			end
+		end
+		lsSort(entries, flags)
+		lsSort(containers, flags)
+		show(entries, true)
+		for _, row in ipairs(containers) do
+			local walkErr = listOne(row.name, #operands > 1, row.inst)
+			if walkErr then complain("ls", walkErr) end
 		end
 	end
 	if #out == 0 and emptyLabel then
@@ -1452,24 +1491,30 @@ HANDLERS.cat = function(self, argv, stdin)
 	-- newline really does join the next one's first line, and that is the answer.
 	-- Anything else here is this shell inventing a file's contents.
 	--
-	-- An unreadable file says so inline and the rest still concatenate, which is
-	-- cat's own behaviour minus the stream: cat sends that line to stderr and
-	-- carries on. `fail()` is deliberately NOT called — it stops the pipeline, and
-	-- `cat good.luau missing.luau | wc -l` has to still count the good one. The
-	-- cost is that the message travels as data, the same seam as every other
-	-- in-band status here; see BASH_FIDELITY.md §3.1. It gets its own newline because,
-	-- unlike a file, it is not text anyone chose the ending of.
+	-- A container's properties are an answer on their own. Beside a script it is a
+	-- directory in a list of files, and `cat src/* > all.luau` must not hold them.
+	local targets: { Instance? } = {}
+	local reading = false
+	for index, operand in ipairs(operands) do
+		targets[index] = self:resolve(operand)
+		reading = reading or targets[index] ~= nil and getSource(targets[index] :: Instance) ~= nil
+	end
 	local parts: { string } = {}
 	local notes: { string } = {}
-	for _, operand in ipairs(operands) do
+	for index, operand in ipairs(operands) do
+		local container = targets[index] ~= nil and getSource(targets[index] :: Instance) == nil
+		if container and reading then
+			complain("cat", operand .. ": Is a directory")
+			continue
+		end
 		local s, err, truncated = self:cat(operand)
 		if truncated then
 			notes[#notes + 1] = truncated
 		end
 		if not s then
-			parts[#parts + 1] = "cat: " .. tostring(err) .. "\n"
+			complain("cat", err)
 		else
-			parts[#parts + 1] = s
+			parts[#parts + 1] = container and s .. "\n" or s
 		end
 	end
 	if #notes > 0 then
@@ -1503,7 +1548,8 @@ HANDLERS.stat = function(self, argv)
 		for _, path in ipairs(#operands > 0 and operands or { "." }) do
 			local target, err = self:resolve(path)
 			if not target then
-				return fail("stat", err)
+				complain("stat", err)
+				continue
 			end
 			local unknown: string? = nil
 			local rendered = format:gsub("%%(.)", function(spec)
@@ -1529,10 +1575,11 @@ HANDLERS.stat = function(self, argv)
 	local parts: { string } = {}
 	for _, path in ipairs(#operands > 0 and operands or { "." }) do
 		local s, err = self:stat(path)
-		if not s then
-			return fail("stat", err)
+		if s then
+			parts[#parts + 1] = s
+		else
+			complain("stat", err)
 		end
-		parts[#parts + 1] = s
 	end
 	return table.concat(parts, "\n\n")
 end
@@ -1572,7 +1619,10 @@ end
 -- answer shaped exactly like a complete one.
 export type TextInput = { path: string?, text: string }
 
-local function inputs(self: any, operands: { string }, stdin: string?): ({ TextInput }?, string?)
+--
+-- With `carryOn`, the command's name, one that cannot be read is complained about
+-- and left out. Without it the first is the answer, which is how sort has it.
+local function inputs(self: any, operands: { string }, stdin: string?, carryOn: string?): ({ TextInput }?, string?)
 	if #operands == 0 then
 		if stdin then
 			self.stdinRead = true
@@ -1583,14 +1633,14 @@ local function inputs(self: any, operands: { string }, stdin: string?): ({ TextI
 	local out: { TextInput } = {}
 	for _, path in ipairs(operands) do
 		local target, err = self:resolve(path)
-		if not target then
-			return nil, err
+		local source = target and getSource(target)
+		if source then
+			out[#out + 1] = { path = instancePath(target), text = source }
+		else
+			local why = target and "not a script: " .. instancePath(target) or err
+			if not carryOn then return nil, why end
+			complain(carryOn, why)
 		end
-		local source = getSource(target)
-		if not source then
-			return nil, "not a script: " .. instancePath(target)
-		end
-		out[#out + 1] = { path = instancePath(target), text = source }
 	end
 	return out, nil
 end
@@ -1670,7 +1720,7 @@ local function headTail(self: any, cmd: string, argv: { string }, stdin: string?
 	end
 	count = count or bare or 10
 
-	local files, err = inputs(self, paths, stdin)
+	local files, err = inputs(self, paths, stdin, cmd)
 	if not files then
 		return fail(cmd, err)
 	end
@@ -1696,7 +1746,7 @@ local function headTail(self: any, cmd: string, argv: { string }, stdin: string?
 		end
 		parts[#parts + 1] = { path = file.path, body = body }
 	end
-	return joinFiles(parts, flags["-v"], flags["-q"])
+	return joinFiles(parts, flags["-v"] or #paths > 1, flags["-q"])
 end
 
 HANDLERS.head = function(self, argv, stdin)
@@ -1716,15 +1766,15 @@ end
 -- second field for them to mistake it for.
 HANDLERS.wc = function(self, argv, stdin)
 	local flags, _, operands = parse(argv)
-	local files, inputErr = inputs(self, operands, stdin)
-	if not files then
-		-- Not a script. A container's only size is its children, which is a real
-		-- answer to `wc /Workspace` and not one wc can compute from text.
-		local target = operands[1] and self:resolve(operands[1])
-		if target and not getSource(target) then
-			return string.format("%d children", #target:GetChildren())
-		end
-		return fail("wc", inputErr)
+	-- A container's only size is its children, which is a real answer to
+	-- `wc /Workspace` and not one wc can compute from text.
+	local only = #operands == 1 and self:resolve(operands[1]) or nil
+	if only and not getSource(only) then
+		return string.format("%d children", #only:GetChildren())
+	end
+	local files, inputErr = inputs(self, operands, stdin, "wc")
+	if not files or #operands == 1 and #files == 0 then
+		return inputErr and fail("wc", inputErr) or ""
 	end
 
 	-- One row per file plus a total, the way wc does it. Asked for one count you
@@ -1770,9 +1820,9 @@ HANDLERS.wc = function(self, argv, stdin)
 		totals[4] += chars
 		totals[5] = math.max(totals[5], longest)
 		local text = render(lines, words, bytes, chars, longest)
-		out[#out + 1] = #files > 1 and (text .. "  " .. tostring(file.path)) or text
+		out[#out + 1] = #operands > 1 and (text .. "  " .. tostring(file.path)) or text
 	end
-	if #files > 1 then
+	if #operands > 1 then
 		out[#out + 1] = render(totals[1], totals[2], totals[3], totals[4], totals[5]) .. "  total"
 	end
 	return table.concat(out, "\n")
@@ -2260,7 +2310,9 @@ HANDLERS.find = function(self, argv)
 	-- whether the expression has any tests: with one, every bare word is a PATH,
 	-- which is GNU's rule and the shape the model writes; with none there is
 	-- nothing else the word could be, so the first is the native `find <pattern>`
-	-- and any after it are paths.
+	-- and any after it are paths. A word with a slash in it, or beside -exec or
+	-- -delete, is a path all the same: `find src -delete` is not every name with
+	-- src in it.
 	--
 	-- ROOTS, plural, because `find /A /B -name x` is how the search gets written
 	-- the moment there is more than one place to look, and it is the exact shape
@@ -2274,7 +2326,7 @@ HANDLERS.find = function(self, argv)
 	for _, arg in ipairs(bare) do
 		if arg:sub(1, 1) == "/" or arg == "." or arg == ".." then
 			roots[#roots + 1] = arg
-		elseif total == 0 and not pattern then
+		elseif total == 0 and not pattern and not (deleting or exec) and not arg:find("/", 1, true) then
 			pattern = arg
 		else
 			roots[#roots + 1] = arg
@@ -2347,7 +2399,8 @@ HANDLERS.find = function(self, argv)
 	for _, where in ipairs(roots) do
 		local batch, err = self:find(where, test, { minDepth = minDepth, maxDepth = maxDepth, all = acting })
 		if not batch then
-			return fail("find", err)
+			complain("find", err)
+			continue
 		end
 		skipped += ((batch :: any).skipped or 0)
 		for _, inst in ipairs(batch) do
@@ -2369,7 +2422,7 @@ HANDLERS.find = function(self, argv)
 		-- correct search that found nothing. grep is the opposite and keeps miss.
 		-- The sentence still must not reach `wc -l` as a row, which is the half
 		-- prose() keeps.
-		return prose("no matches")
+		return #complaints > 0 and "" or prose("no matches")
 	end
 
 	if deleting and exec then
@@ -2474,7 +2527,8 @@ HANDLERS.find = function(self, argv)
 		-- Saved because runCommand RESETS these on entry and reads them again after
 		-- this handler returns: without the restore, find's own status would be
 		-- whatever the last thing it ran happened to leave behind.
-		local outerTrailer = trailer
+		local kept, rootsMissing, clean = complaints, #complaints > 0, true
+		local notes: { string } = {}
 		local pieces: { string } = {}
 		local runs: { { string } } = {}
 		if exec.batch then
@@ -2488,17 +2542,24 @@ HANDLERS.find = function(self, argv)
 		for _, one in ipairs(runs) do
 			breathe()
 			local output, ok = runCommand(self, one, nil)
+			clean = clean and ok and (exitStatus or 0) == 0
+			table.move(complaints, 1, #complaints, #kept + 1, kept)
+			if trailer then notes[#notes + 1] = trailer end
 			if not ok and failed then
 				-- Stopped at the first real failure, the way a pipeline is, and for
 				-- the same reason: `failed` means the output IS the message, so
 				-- letting it run on would mix an error into the results as data with
 				-- nothing to tell them apart.
-				trailer = outerTrailer
+				complaints, exitStatus = kept, nil
+				trailer = #notes > 0 and firstOf(notes) or nil
 				return fail("find", output)
 			end
 			if not missText then pieces[#pieces + 1] = written(one, output) end
 		end
-		failed, unmatched, missText, trailer = false, false, false, outerTrailer
+		failed, unmatched, missText = false, false, false
+		complaints, trailer = kept, #notes > 0 and firstOf(notes) or nil
+		-- What a `\;` command answered is not find's status; under `+` it is.
+		exitStatus = rootsMissing and 2 or exec.batch and not clean and 1 or 0
 		return table.concat(pieces)
 	end
 
@@ -2516,12 +2577,7 @@ HANDLERS.find = function(self, argv)
 	return table.concat(lines, "\n")
 end
 
-HANDLERS.which = function(self, argv)
-	local flags, _, operands = parse(argv)
-	local name = operands[1]
-	if not name or name == "" then
-		return "which: requires a name"
-	end
+local function whichOne(self: any, name: string, where: string?, all: boolean): string?
 	-- `which` answers "what runs when I type this", so the command table is the
 	-- only correct place to look first. It used to go straight to find(), which
 	-- searched the DataModel for an INSTANCE named "grep" and reported whichever
@@ -2536,28 +2592,45 @@ HANDLERS.which = function(self, argv)
 	end
 	local why = UNSUPPORTED[name]
 	if why then
-		return fail("which", name .. ": " .. why)
+		return complain("which", name .. ": " .. why)
 	end
 	-- Not a command. Locating an instance by that name is the only other thing
 	-- the word could mean here, so keep it, just no longer as the first answer.
 	local matches = nameMatcher(name)
-	local found, err = self:find(operands[2], function(inst)
+	local found, err = self:find(where, function(inst)
 		return Fs.matchesName(inst, matches)
 	end)
 	if not found then
-		return fail("which", err)
+		return complain("which", err)
 	end
 	if #found == 0 then
-		return fail("which", name .. ": not a command, and no instance by that name")
+		return complain("which", name .. ": not a command, and no instance by that name")
 	end
 	-- -a lists every match; without it which answers with the first, the way it
 	-- reports the first thing on the PATH.
 	local out: { string } = {}
 	for _, inst in ipairs(found) do
 		out[#out + 1] = instancePath(inst)
-		if not flags["-a"] then
+		if not all then
 			break
 		end
+	end
+	return table.concat(out, "\n")
+end
+
+HANDLERS.which = function(self, argv)
+	local flags, _, operands = parse(argv)
+	if #operands == 0 or operands[1] == "" then
+		return "which: requires a name"
+	end
+	-- `which Name /Path` looks for an instance under that path. Any other word is
+	-- one more name to answer for.
+	local last, where = operands[#operands], nil
+	if #operands > 1 and (last == "." or last:find("/", 1, true)) then where = table.remove(operands) end
+	local out: { string } = {}
+	for _, name in ipairs(operands) do
+		local answer = whichOne(self, name, where, flags["-a"] == true)
+		if answer then out[#out + 1] = answer end
 	end
 	return table.concat(out, "\n")
 end
@@ -2703,6 +2776,19 @@ HANDLERS["["] = HANDLERS.test
 HANDLERS.command = function(self, argv)
 	local flags, _, operands = parse(argv)
 	local name = operands[1]
+	-- Several names are several answers, and it is true when any of them exists.
+	if #operands > 1 and (flags["-v"] or flags["-V"]) then
+		local out: { string } = {}
+		for _, one in ipairs(operands) do
+			local answer = HANDLERS.command(self, { "command", flags["-V"] and "-V" or "-v", one })
+			if failed then complain("command", one .. ": not found")
+			elseif answer ~= "" then out[#out + 1] = answer end
+			failed = false
+		end
+		unmatched = #out == 0
+		if not unmatched then exitStatus = 0 end
+		return table.concat(out, "\n")
+	end
 	if not name or name == "" then
 		-- No operand is a malformed invocation, not a lookup that missed. Silence
 		-- is only the right answer for a name that was actually searched for, so
@@ -3019,13 +3105,24 @@ HANDLERS.grep = function(self, argv, stdin)
 	end
 
 	local scope = { include = nameFilter(values["--include"]), exclude = nameFilter(values["--exclude"]) }
+	-- A path that does not resolve is left out. -s keeps quiet about it, and it is
+	-- status 2 either way.
+	local found: { string } = {}
+	local named: { string } = type(path) == "table" and path or { path }
+	for _, name in ipairs(named) do
+		local target, resolveErr = self:resolve(name)
+		if target then
+			found[#found + 1] = name
+		elseif flags["-s"] then
+			exitStatus = 2
+		else
+			complain("grep", resolveErr)
+		end
+	end
+	if #named > 0 and #found == 0 then return "" end
+	if type(path) == "table" then path = found end
 	local hits, err = self:grep(programs, path, opts, scope)
 	if not hits then
-		-- -s is grep's "suppress messages about unreadable files". A path that
-		-- does not resolve is exactly that case, so it becomes a silent miss.
-		if flags["-s"] then
-			return ""
-		end
 		return fail("grep", err)
 	end
 	local matches = countMatches(hits)
@@ -3033,6 +3130,8 @@ HANDLERS.grep = function(self, argv, stdin)
 	if flags["-q"] then
 		if matches == 0 then
 			unmatched = true
+		else
+			exitStatus = 0 -- a match is the answer, whatever else went wrong
 		end
 		return ""
 	end
@@ -3137,7 +3236,7 @@ HANDLERS.grep = function(self, argv, stdin)
 	local single = only ~= nil and getSource(only) ~= nil
 	local showPath = flags["-H"] == true or (not flags["-h"] and not single)
 	local flat = self.toFile == true
-	local body = formatHits(hits, showPath, flags["-n"] == true or not (single or flat),
+	local body = formatHits(hits, showPath, flags["-n"] == true or showPath and not (single or flat),
 		before + after > 0, flat)
 	local skipped = (hits :: any).skipped
 	if skipped then
@@ -3439,6 +3538,7 @@ end
 -- global dedupe would make `uniq -c` counts wrong for anyone who relies on it.
 HANDLERS.uniq = function(self, argv, stdin)
 	local flags, values, operands = parse(argv)
+	if #operands > 1 then return fail("uniq", "takes one file here — send the output to another with `>`") end
 	local input, inputErr = textInput(self, operands, stdin)
 	if not input then return fail("uniq", inputErr) end
 
@@ -3519,18 +3619,20 @@ HANDLERS.mkdir = function(self, argv)
 			if flags["-p"] then
 				-- Every missing segment, in order, and -p is also mkdir's "already
 				-- there is fine", so an existing path is a success, not an error.
-				local walked = dir:sub(1, 1) == "/" and "" or self:pwd()
+				local walked, made = dir:sub(1, 1) == "/" and "" or self:pwd(), true
 				for segment in dir:gmatch("[^/]+") do
 					local parentPath = walked == "" and "/" or walked
 					walked = (walked == "" and "" or walked) .. "/" .. segment
 					if not self:resolve(walked) then
 						local _, err = self:create("Folder", segment, parentPath)
 						if err then
-							return fail("mkdir", err)
+							complain("mkdir", err)
+							made = false
+							break
 						end
 					end
 				end
-				if flags["-v"] then
+				if flags["-v"] and made then
 					out[#out + 1] = "created " .. walked
 				end
 			else
@@ -3539,13 +3641,15 @@ HANDLERS.mkdir = function(self, argv)
 				if self:resolve(dir) then
 					-- GNU exits 1 here. Reporting "already exists" on stdout with a
 					-- zero status made `mkdir d && cd d` run against someone else's d.
-					return fail("mkdir", string.format("cannot create directory %q: File exists", dir))
+					complain("mkdir", string.format("cannot create directory %q: File exists", dir))
+					continue
 				end
 				local s, err = self:create("Folder", leaf, parentPath)
-				if not s then
-					return fail("mkdir", err)
+				if s then
+					out[#out + 1] = s
+				else
+					complain("mkdir", err)
 				end
-				out[#out + 1] = s
 			end
 		end
 	end
@@ -3608,7 +3712,8 @@ HANDLERS.touch = function(self, argv)
 				local class, name = classFor(leaf)
 				local s, err = self:create(class, name, parentPath)
 				if not s then
-					return fail("touch", err)
+					complain("touch", err)
+					continue
 				end
 				local created = self:resolve(target)
 				if created and when then
@@ -3644,17 +3749,18 @@ HANDLERS.rm = function(self, argv)
 			local children = #doomed:GetChildren()
 			-- -d removes an empty container, which is the one case that needs no -r.
 			if not (flags["-d"] and children == 0) then
-				return fail("rm", string.format(
+				complain("rm", string.format(
 					"%s is a container%s — use -r to remove it and everything inside",
 					instancePath(doomed),
 					children > 0 and string.format(" with %d children", children) or " (empty; -d also works)"))
+				continue
 			end
 		end
 		local s, err = self:remove(path)
 		if not s then
 			-- -f makes a missing path a no-op rather than a failure, which is what
 			-- lets `rm -f x` be safe to run whether or not x is there.
-			return fail("rm", err)
+			complain("rm", err)
 		else
 			out[#out + 1] = s
 		end
@@ -3698,8 +3804,8 @@ local function moveOrCopy(self: any, cmd: string, argv: { string }): string
 		if cmd == "mv" then s, err = self:move(source, destination, opts)
 		else s, err = self:copy(source, destination, opts) end
 		-- -f is permission to overwrite, never permission to conceal a failure.
-		if not s then return fail(cmd, err) end
-		if s ~= "" then out[#out + 1] = s end
+		if not s then complain(cmd, err)
+		elseif s ~= "" then out[#out + 1] = s end
 	end
 	return announce(out)
 end
@@ -3757,7 +3863,8 @@ HANDLERS.chmod = function(self, argv)
 	for index = 2, #operands do
 		local target, err = self:resolve(operands[index])
 		if not target then
-			return flags["-f"] and "" or fail("chmod", err)
+			if not flags["-f"] then complain("chmod", err) end
+			continue
 		end
 		local targets = { target }
 		if flags["-R"] then
@@ -3776,7 +3883,7 @@ HANDLERS.chmod = function(self, argv)
 			end
 		end)
 		if applyErr then
-			return fail("chmod", applyErr)
+			complain("chmod", applyErr)
 		end
 	end
 	if #out == 0 then
@@ -3994,10 +4101,25 @@ HANDLERS.sed = function(self, argv, stdin)
 			"drop one of them")
 	end
 
-	local sources, inputErr = inputs(self, files, stdin)
+	-- A missing file is skipped. A container ends the run there, with the files
+	-- before it done, which is where sed itself gives up.
+	local stopped: string? = nil
+	for index, path in ipairs(files) do
+		local target = self:resolve(path)
+		if target and not getSource(target) then
+			stopped = string.format("%s is not a script, so nothing from it on was %s",
+				instancePath(target), flags["-i"] and "edited" or "read")
+			if index == 1 then return fail("sed", stopped) end
+			files = table.move(files, 1, index - 1, 1, {})
+			break
+		end
+	end
+
+	local sources, inputErr = inputs(self, files, stdin, "sed")
 	if not sources then
 		return fail("sed", inputErr)
 	end
+	if stopped then complain("sed", stopped) end
 
 	local quiet = flags["-n"] == true
 	local streams: { { path: string?, lines: { string } } } = {}
@@ -4291,7 +4413,7 @@ HANDLERS.cut = function(self, argv, stdin)
 	local skipUndelimited = flags["-s"] == true
 	local outputDelimiter = valueOf(values, "--output-delimiter") or delimiter
 
-	local files, inputErr = inputs(self, operands, stdin)
+	local files, inputErr = inputs(self, operands, stdin, "cut")
 	if not files then
 		return fail("cut", inputErr)
 	end
@@ -4534,7 +4656,9 @@ HANDLERS.file = function(self, argv)
 	for _, path in ipairs(operands) do
 		local target, err = self:resolve(path)
 		if not target then
-			return fail("file", err)
+			-- An answer rather than an error, and status 0, as file(1) has it.
+			out[#out + 1] = string.format("%s: cannot open (%s)", path, tostring(err))
+			continue
 		end
 		local kind = target.ClassName
 		if isScript(target) then
@@ -4560,18 +4684,21 @@ HANDLERS.rmdir = function(self, argv)
 	for _, path in ipairs(operands) do
 		local target, err = self:resolve(path)
 		if not target then
-			return fail("rmdir", err)
+			complain("rmdir", err)
+			continue
 		end
 		if isScript(target) then
-			return fail("rmdir", string.format("%s is a script, not a container — use rm",
+			complain("rmdir", string.format("%s is a script, not a container — use rm",
 				instancePath(target)))
+			continue
 		end
 		local children = #target:GetChildren()
 		if children > 0 then
-			return fail("rmdir", string.format(
+			complain("rmdir", string.format(
 				"%s is not empty (%d children) — rmdir only removes empty containers, " ..
 					"`rm -r` removes one and everything inside",
 				instancePath(target), children))
+			continue
 		end
 		-- -p removes the components NAMED IN THE PATH and stops. It used to climb
 		-- until it met something non-empty, which walked past the operand into the
@@ -4585,7 +4712,8 @@ HANDLERS.rmdir = function(self, argv)
 		remaining -= 1
 		local s, removeErr = self:remove(instancePath(target))
 		if not s then
-			return fail("rmdir", removeErr)
+			complain("rmdir", removeErr)
+			continue
 		end
 		out[#out + 1] = s
 		while flags["-p"] and climbing and remaining > 0 do
@@ -4594,8 +4722,9 @@ HANDLERS.rmdir = function(self, argv)
 			-- removed what it could and the path it was given is still there.
 			-- Returning 0 with no diagnostic said the whole path was gone.
 			if #climbing:GetChildren() > 0 then
-				return fail("rmdir", string.format("failed to remove %s: Directory not empty",
+				complain("rmdir", string.format("failed to remove %s: Directory not empty",
 					instancePath(climbing)))
+				break
 			end
 			local parent = climbing.Parent
 			local up, upErr = self:remove(instancePath(climbing))
@@ -6005,6 +6134,7 @@ Shell.COMMANDS = COMMANDS
 -- alone: the runtime reads argv[1] again after this returns.
 function runCommand(self: any, argv: { string }, stdin: string?): (string, boolean)
 	failed, unmatched, missText, trailer, exitStatus = false, false, false, nil, nil
+	complaints = {}
 	local args = table.clone(argv)
 	if #args == 0 then
 		return "", true
@@ -6048,7 +6178,7 @@ function runCommand(self: any, argv: { string }, stdin: string?): (string, boole
 			cmd, table.concat(COMMANDS, " "))), false
 	end
 
-	return output, not (failed or unmatched)
+	return output, not (failed or unmatched or #complaints > 0)
 end
 
 -- The runtime passes already-expanded argv to the command table and receives
@@ -6092,13 +6222,15 @@ function runtimeApi()
 		command = function(term, argv, stdin, stream)
 			local out, ok = runCommand(term, argv, stdin)
 			local erroring, isProse, notes = failed, missText, trailer
-			local code = exitStatus or (ok and 0 or erroring and 2 or 1)
+			local code = exitStatus or (ok and 0 or (erroring or #complaints > 0) and 2 or 1)
 			local function line(text) return text ~= "" and text:sub(-1) ~= "\n" and text .. "\n" or text end
-			if erroring then return { out = "", code = code, err = line(out) } end
-			if isProse then return { out = "", code = code, err = notes and line(notes) or "", prose = out } end
+			local err = line(firstOf(complaints))
+			if erroring then return { out = "", code = code, err = err .. line(out) } end
+			err ..= notes and line(notes) or ""
+			if isProse then return { out = "", code = code, err = err, prose = out } end
 			local rawOutput
 			out, rawOutput = written(argv, out)
-			return { out = out, code = code, err = notes and line(notes) or "",
+			return { out = out, code = code, err = err,
 				preserveNewline = rawOutput and (stdin == nil or stream.preserveNewline == true) }
 		end,
 	}
