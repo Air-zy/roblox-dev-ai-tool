@@ -499,6 +499,19 @@ function Regression.run(Terminal, Shell)
 		check("find . -name '*.txt' -exec cat {} \\; | wc -l", "3")
 		check("find . -name '*.txt' -exec grep b {} \\;", "b")
 		check("sort two.txt -o two.txt 2>/dev/null", "")
+		check("printf 'k\\nv\\n' > s1.txt; printf 'm\\n' > s2.txt; sed -i.bak s/k/K/ s1.txt 2>/dev/null; cat s1.txt s1.txt.bak; sed '/K/r s2.txt' s1.txt; echo in | sed '1r /dev/stdin' s2.txt",
+			"K\nv\nk\nv\nK\nm\nv\nm\nin")
+		check("sed -s '$!N;s/\\n/+/;x;G' s1.txt s2.txt; sed -i -z 's/K\\nv/one/' s1.txt 2>/dev/null; cat s1.txt; sed -i 1q s1.txt s2.txt 2>/dev/null; cat s2.txt; rm s1.txt s2.txt s1.txt.bak 2>/dev/null",
+			"\nK+v\n\nm\none\nm")
+		contains("echo a | sed ':a;s/a/aa/;ta'", "check the loop")
+		contains("echo a | sed 'bx'", "no label :x")
+		contains("echo a | sed '1{p'", "{ without a }")
+		contains("echo a | sed 's//x/'", "there is none yet")
+		contains("echo a | sed 'w out'", 'unsupported command "w"')
+		contains("echo a | sed '1r nosuch.txt'", "nosuch.txt")
+		contains("echo a | sed 1dfoo", "a command ends at a ;")
+		-- One character repeated over a whole file is a loop, not a call for each.
+		check("for i in {1..500}; do echo \"local value$i = compute($i) -- and something after it, to make it long\"; done | sed -z 's/.*compute/X/;s/[^X]*$/Y/'", "XY")
 		-- Several files are one stream to sed, but not under -i or -s.
 		check("sed s/b/d/ one.txt two.txt > out.txt; cat -E out.txt", "c$\n$\nd$\n")
 		check("sed -n '3p;$=' one.txt two.txt", "b\n3")

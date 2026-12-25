@@ -13,50 +13,75 @@ local ESCAPES: { [string]: string } = {
 }
 
 -- sed
--- As much of sed as has a meaning here: substitution, transliteration, delete,
--- explicit print, quit, line numbering and the three text commands, each with
--- an optional address that is a line number, `$`, a /pattern/, or a range of
--- either. Expressions come from -e (repeatable) or the first operand and run in
--- order against every line, which is what makes `sed -e '/^%-%-/d' -e 's/a/b/'`
--- mean what it does in sed.
+-- GNU sed without what writes or runs something other than its operands (w, W, e)
+-- and without l, z, F and R. Expressions come from -e (repeatable) or the first
+-- operand and run in order against every line, which is what makes
+-- `sed -e '/^%-%-/d' -e 's/a/b/'` mean what it does in sed.
 --
 -- Reading an arbitrary window of a script is the reason addresses exist here at
 -- all: it was otherwise `head -N | tail -M` and a subtraction the caller had to
 -- get right every time, and getting it wrong returns a plausible block from the
 -- wrong part of the file.
-type SedAddress = number | string | { pattern: string }
-type SedCommand = { from: SedAddress?, to: SedAddress?, name: string, args: any }
+-- An address is a line number, "$", { program } (none for an empty //, which is the
+-- pattern last used), { first, step } for 1~2, or { plus } to end a range, for +3.
+type SedAddress = any
+type SedCommand = { from: SedAddress?, to: SedAddress?, negate: boolean, name: string, args: any, jump: number? }
+
+-- `\x27` is how a quote gets into a quoted script. The character is read as if it had
+-- been typed: `\x2e` is any character, as in GNU sed 4.9.
+local function plainHex(pattern: string): string
+	return (pattern:gsub("\\(.)(%x?%x?)", function(c, hex)
+		if c ~= "x" or hex == "" then return nil end
+		return string.char(tonumber(hex, 16) :: number)
+	end))
+end
 
 -- One endpoint of an address, starting at `at`. Returns the endpoint and the
--- position after it, or nil when there is no address here at all.
-local function parseAddressPart(expr: string, at: number, ere: boolean): (SedAddress?, number)
+-- position after it, or nil when there is no address here at all, and why if there
+-- was meant to be one.
+local function parseAddressPart(expr: string, at: number, ere: boolean): (SedAddress?, number, string?)
 	local c = expr:sub(at, at)
 	if c == "$" then
 		return "$", at + 1
 	end
-	if c == "/" then
-		local i = at + 1
+	if c == "/" or c == "\\" then
+		-- \,a/b, is /a\/b/ with a delimiter that needs no escaping.
+		local delim = c == "/" and c or expr:sub(at + 1, at + 1)
+		local i = c == "/" and at + 1 or at + 2
 		local buf: { string } = {}
 		while i <= #expr do
 			local ch = expr:sub(i, i)
-			if ch == "\\" and expr:sub(i + 1, i + 1) == "/" then
-				buf[#buf + 1] = "/"
+			if ch == "\\" then
+				local following = expr:sub(i + 1, i + 1)
+				buf[#buf + 1] = following == delim and following or ch .. following
 				i += 2
-			elseif ch == "/" then
+			elseif ch == delim then
+				local fold = expr:sub(i + 1, i + 1) == "I"
+				local after = fold and i + 2 or i + 1
+				local source = plainHex(table.concat(buf))
+				if source == "" then
+					return {}, after
+				end
 				-- Compiled here rather than matched as text later: an address is a
 				-- real pattern in sed, in the same dialect as the s/// it sits
 				-- beside, and compiling once beats compiling per line.
-				local program = Regex.compile(table.concat(buf), { ere = ere })
+				local program, err = Regex.compile(source, { ere = ere, ignoreCase = fold })
 				if not program then
-					return nil, at
+					return nil, at, err
 				end
-				return { program = program }, i + 1
+				return { program = program }, after
 			else
 				buf[#buf + 1] = ch
 				i += 1
 			end
 		end
-		return nil, at
+		return nil, at, "unterminated address: " .. expr:sub(at)
+	end
+	local first, step, stepped = expr:match("^(%d+)~(%d+)()", at)
+	if first and tonumber(step) == 0 then
+		return tonumber(first), stepped
+	elseif first then
+		return { first = tonumber(first), step = tonumber(step) }, stepped
 	end
 	local digits = expr:match("^%d+", at)
 	if digits then
@@ -67,28 +92,51 @@ end
 
 -- sed's replacement syntax, which is not Lua's: `\1`-`\9` are the groups, `&` is
 -- the whole match, and `\&` is a literal ampersand. Lua's `%1` went with the Lua
--- patterns it belonged to.
+-- patterns it belonged to. `\U` and `\L` change case up to `\E`, `\u` and `\l` the
+-- next character.
 local function expandReplacement(replacement: string, whole: string, caps: { string }): string
 	local buf: { string } = {}
+	local case: string?, once: string? = nil, nil
+	local function add(text: string)
+		if case then
+			text = case == "U" and text:upper() or text:lower()
+		end
+		if once and text ~= "" then
+			local first = text:sub(1, 1)
+			text = (once == "u" and first:upper() or first:lower()) .. text:sub(2)
+			once = nil
+		end
+		buf[#buf + 1] = text
+	end
 	local i = 1
 	while i <= #replacement do
 		local c = replacement:sub(i, i)
 		if c == "\\" and i < #replacement then
 			local following = replacement:sub(i + 1, i + 1)
 			local group = tonumber(following)
+			local hex = following == "x" and replacement:match("^%x%x?", i + 2)
 			if group and group >= 1 then
 				-- An unmatched group is the empty string, as it is in sed, not an
 				-- error, and not the literal text "\1".
-				buf[#buf + 1] = caps[group] or ""
+				add(caps[group] or "")
+			elseif hex then
+				add(string.char(tonumber(hex, 16) :: number))
+				i += #hex
+			elseif following == "U" or following == "L" then
+				case = following
+			elseif following == "E" then
+				case, once = nil, nil
+			elseif following == "u" or following == "l" then
+				once = following
 			else
-				buf[#buf + 1] = ESCAPES[following] or following
+				add(ESCAPES[following] or following)
 			end
 			i += 2
 		elseif c == "&" then
-			buf[#buf + 1] = whole
+			add(whole)
 			i += 1
 		else
-			buf[#buf + 1] = c
+			add(c)
 			i += 1
 		end
 	end
@@ -150,19 +198,28 @@ local function substitute(program: any, text: string, replacement: string,
 	return table.concat(out), changed
 end
 
--- Split `expr` into its address (if any) and the command that follows.
-local function parseAddress(expr: string, ere: boolean): (SedAddress?, SedAddress?, string)
-	local from, at = parseAddressPart(expr, 1, ere)
+-- Split `expr` into its address (if any), whether a `!` turns that around, and the
+-- command that follows.
+local function parseAddress(expr: string, ere: boolean): (SedAddress?, SedAddress?, boolean, string, string?)
+	local from, at, err = parseAddressPart(expr, 1, ere)
 	if not from then
-		return nil, nil, expr
+		return nil, nil, false, expr, err
 	end
-	if expr:sub(at, at) == "," then
-		local to, after = parseAddressPart(expr, at + 1, ere)
-		if to then
-			return from, to, expr:sub(after)
+	local to: SedAddress? = nil
+	local comma = expr:match("^%s*,%s*()", at) :: any
+	if comma then
+		local count, after = expr:match("^%+(%d+)()", comma)
+		if count then
+			to, at = { plus = tonumber(count) }, after :: any
+		else
+			to, at, err = parseAddressPart(expr, comma, ere)
+			if not to then
+				return nil, nil, false, expr, err or "expected an address after the comma"
+			end
 		end
 	end
-	return from, from, expr:sub(at)
+	local after = expr:match("^%s*!%s*()", at) :: any
+	return from, to, after ~= nil, expr:sub(after or at)
 end
 
 -- Split `s/a/b/flags` (or y///) on its delimiter.
@@ -201,14 +258,15 @@ local function splitDelimited(rest: string, delim: string): { string }
 	return parts
 end
 
--- Cut a script into single commands. A `;` or a newline ends one, except inside an
--- /address/, inside s/// and y///, and in the text of a, i and c, which runs to the
--- end of its line. Cutting at every `;` took the one off `i\    return x;`.
+-- Cut a script into single commands. A `;`, a newline or a `}` ends one, except
+-- inside an /address/, inside s/// and y///, and in the text of a, i and c and the
+-- name after r, which run to the end of the line. Cutting at every `;` took the one
+-- off `i\    return x;`. A `{` ends after itself and a `}` is a command of its own.
 local function splitSedScript(script: string, extended: boolean): { string }
 	local pieces: { string } = {}
 	local at = script:match("^[%s;]*()") :: any
 	while at <= #script do
-		local _, _, body = parseAddress(script:sub(at), extended)
+		local _, _, _, body = parseAddress(script:sub(at), extended)
 		body = body:gsub("^[ \t]+", "")
 		local i = #script - #body + 1
 		local name = body:sub(1, 1)
@@ -218,6 +276,10 @@ local function splitSedScript(script: string, extended: boolean): { string }
 			while i <= #script and script:sub(i, i) ~= "\n" do
 				i += if script:sub(i, i) == "\\" then 2 else 1
 			end
+		elseif name == "{" or name == "}" then
+			i += 1
+		elseif name == "r" then
+			i = script:find("\n", i, true) or #script + 1
 		else
 			if name == "s" or name == "y" then
 				local delim, seen = body:sub(2, 2), 0
@@ -230,7 +292,7 @@ local function splitSedScript(script: string, extended: boolean): { string }
 					i += if c == "\\" then 2 else 1
 				end
 			end
-			i = script:find("[;\n#]", i) or #script + 1
+			i = script:find("[;\n#}]", i) or #script + 1
 		end
 		local piece = script:sub(at, i - 1)
 		if not isText then
@@ -252,8 +314,22 @@ end
 -- way. Patterns and addresses are compiled HERE rather than matched as text
 -- later, so a bad one is refused before a single line runs.
 local function parseSedCommand(expr: string, extended: boolean): (SedCommand?, string?)
-	local from, to, body = parseAddress((expr:gsub("^%s+", "")), extended)
+	local from, to, negate, body, addressErr = parseAddress((expr:gsub("^%s+", "")), extended)
+	if addressErr then
+		return nil, addressErr
+	end
 	body = body:gsub("^%s+", "")
+	-- 0 is the line before the first, so that 0,/x/ can end on line 1.
+	if from == 0 and not (type(to) == "table" and not to.plus) then
+		return nil, "line 0 can only start a range that ends at a pattern, as in 0,/x/"
+	end
+	-- 3,3 is line 3, and not a range that n can jump into.
+	if from == to then
+		to = nil
+	end
+	local function command(name: string, args: any): (SedCommand?, string?)
+		return { from = from, to = to, negate = negate, name = name, args = args }, nil
+	end
 	-- A reversed numeric range selects nothing. sed would print nothing and call
 	-- it a success, which is indistinguishable from "those lines were empty"
 	-- and `10,2p` is always a typo for `2,10p`.
@@ -265,7 +341,7 @@ local function parseSedCommand(expr: string, extended: boolean): (SedCommand?, s
 		if from then
 			-- `sed -n '10,40'` with no command: printing is what was meant, and
 			-- guessing beats an error nobody can act on.
-			return { from = from, to = to, name = "p", args = nil }, nil
+			return command("p")
 		end
 		return nil, "empty expression"
 	end
@@ -308,20 +384,65 @@ local function parseSedCommand(expr: string, extended: boolean): (SedCommand?, s
 			args.print = mod:find("p", 1, true) ~= nil
 			args.occurrence = occurrence
 			-- sed is BRE by default and ERE under -E/-r, exactly as grep is.
-			local program, compileErr = Regex.compile(pattern,
-				{ ere = extended, ignoreCase = mod:find("[iI]") ~= nil })
-			if not program then
-				return nil, compileErr
+			-- An empty pattern is the last one used, which only running it can tell.
+			if pattern ~= "" then
+				local program, compileErr = Regex.compile(plainHex(pattern),
+					{ ere = extended, ignoreCase = mod:find("[iI]") ~= nil })
+				if not program then
+					return nil, compileErr
+				end
+				args.program = program
 			end
-			args.program = program
-		else
-			args.pattern = pattern
+			return command(name, args)
 		end
-		return { from = from, to = to, name = name, args = args }, nil
+		-- Characters, not ranges: y/a-z/A-Z/ is about a, - and z.
+		local map: { [string]: string } = {}
+		local sets: { { string } } = {}
+		for index = 1, 2 do
+			local set: { string } = {}
+			for escape, c in parts[index]:gmatch("(\\?)(.)") do
+				set[#set + 1] = escape == "" and c or ESCAPES[c] or c
+			end
+			sets[index] = set
+		end
+		if #sets[1] ~= #sets[2] then
+			return nil, "y/// needs both sets to be the same length"
+		end
+		for index, c in ipairs(sets[1]) do
+			map[c] = map[c] or sets[2][index]
+		end
+		return command(name, map)
 	end
 
-	if name == "d" or name == "p" or name == "q" or name == "=" then
-		return { from = from, to = to, name = name, args = nil }, nil
+	local rest = body:sub(2):gsub("^%s+", "")
+	if name == ":" or name == "b" or name == "t" or name == "T" then
+		if name == ":" and (from or rest == "") then
+			return nil, from and ": does not take an address" or ": needs a label, as in :a"
+		end
+		return command(name, rest)
+	end
+	if name == "q" or name == "Q" then
+		if not rest:find("^%d*$") then
+			return nil, "expected an exit status after " .. name .. ", got " .. rest
+		elseif to then
+			return nil, name .. " takes one address, not a range"
+		end
+		return command(name, tonumber(rest) or 0)
+	end
+	if name == "r" then
+		if rest == "" then
+			return nil, "expected a file name after r"
+		end
+		return command(name, rest)
+	end
+	if name:find("[dDpPnNgGhHx={}]") then
+		if name == "}" and from then
+			return nil, "} does not take an address"
+		end
+		if rest ~= "" and name ~= "{" then
+			return nil, string.format("%q after %s: a command ends at a ; or a new line", rest, name)
+		end
+		return command(name)
 	end
 
 	if name == "a" or name == "i" or name == "c" then
@@ -333,74 +454,118 @@ local function parseSedCommand(expr: string, extended: boolean): (SedCommand?, s
 		end
 		if text == "\\" then
 			-- `$a\` is the idiom for "end the file with a newline": no text at all.
-			return { from = from, to = to, name = name, args = nil }, nil
+			return command(name)
 		end
 		text = text:gsub("^\\\n?", ""):gsub("\\(.?)", function(c)
 			return c ~= "b" and ESCAPES[c] or c
 		end)
-		return { from = from, to = to, name = name, args = text }, nil
+		return command(name, text)
 	end
 
-	return nil, string.format("unsupported command %q — sed here does s/// and y/// " ..
-		"substitution, d (delete), p (print), q (quit), = (line number) and " ..
-		"a/i/c (append, insert, change), each with an optional address", name)
+	return nil, string.format("unsupported command %q — sed here does s y d D p P n N g G h H x, " ..
+		"a i c r, =, q Q, { }, and : b t T, each with an optional address", name)
 end
 
--- Does this command's address select line `index`? `active` carries the state of
--- a /start/,/end/ range across lines, which is the only part of matching that
--- cannot be decided from one line alone.
+-- Where every { and every jump goes. Returns what is wrong, if anything is.
+local function linkSedCommands(commands: { SedCommand }): string?
+	local labels: { [string]: number }, open: { number } = {}, {}
+	for index, command in ipairs(commands) do
+		if command.name == ":" then
+			labels[command.args] = index
+		elseif command.name == "{" then
+			open[#open + 1] = index
+		elseif command.name == "}" then
+			local start = table.remove(open)
+			if not start then
+				return "} without a {"
+			end
+			commands[start].jump = index
+		end
+	end
+	if #open > 0 then
+		return "{ without a }"
+	end
+	for _, command in ipairs(commands) do
+		if command.name == "b" or command.name == "t" or command.name == "T" then
+			command.jump = command.args == "" and #commands + 1 or labels[command.args]
+			if not command.jump then
+				return "no label :" .. command.args .. " to jump to"
+			end
+		end
+	end
+	return nil
+end
+
+-- Does this command's address select line `index`? `state` carries what cannot be
+-- decided from one line alone: where each range is up to (`active`, by the command's
+-- position), and the pattern last used, which is what an empty one means.
 --
 -- The second answer is whether the range goes on past this line. Only `c` asks:
 -- it prints its text once, where the range ends.
-local function sedSelects(command: SedCommand, index: number, line: string,
-	total: number, active: { [number]: boolean }, slot: number): (boolean, boolean)
-	local function endpoint(address: SedAddress?): boolean?
-		if address == nil then
-			return nil
-		end
+local function sedSelects(command: SedCommand, index: number, text: () -> string,
+	total: number, state: any, slot: number): (boolean, boolean)
+	local from, to = command.from, command.to
+	local function matches(address: SedAddress): boolean
 		if address == "$" then
 			return index == total
-		end
-		if type(address) == "number" then
+		elseif type(address) == "number" then
 			return index == address
+		elseif address.step then
+			return index >= address.first and (index - address.first) % address.step == 0
 		end
-		return (address :: any).program:find(line) ~= nil
+		local program = address.program or state.last
+		if not program then
+			error("an empty pattern means the last one used, and there is none yet", 0)
+		end
+		state.last = program
+		return program:find(text()) ~= nil
 	end
 
-	if command.from == nil then
+	if from == nil then
 		return true, false
+	elseif to == nil then
+		return matches(from), false
 	end
-	-- A single address, or a numeric range, both answer from this line alone.
-	if command.from == command.to then
-		return endpoint(command.from) == true, false
+	-- What the range is waiting for: a line to end on, or true for a pattern.
+	local active = state.active[slot]
+	if active == nil and from == 0 then
+		active = true
 	end
-	local last = command.to == "$" and total or command.to
-	if type(command.from) == "number" and type(last) == "number" then
-		return index >= (command.from :: number) and index <= last, index < last
+	if type(active) == "number" then
+		-- n and N can have gone past the line it was to end on.
+		state.active[slot] = if index < active then active else false
+		return index <= active, index < active
+	elseif active then
+		state.active[slot] = not matches(to)
+		return true, state.active[slot]
 	end
-	-- A pattern range: on until the closing address matches.
-	if active[slot] then
-		if type(last) == "number" then
-			active[slot] = index < last
-			return index <= last, index < last
+	-- They can go past a line it was to start on, too.
+	if type(from) == "number" then
+		if active ~= nil or index < from or type(to) == "number" and index > to then
+			return false, false
 		end
-		active[slot] = endpoint(command.to) ~= true
-		return true, active[slot]
+	elseif not matches(from) then
+		return false, false
 	end
-	if endpoint(command.from) == true then
-		-- A one-line range is legal: /a/,/a/ ends where it starts only if the
-		-- closing address is checked from the NEXT line, which is what sed does.
-		-- A line number already reached closes it here: /a/,2 from line 3 is line 3.
-		active[slot] = type(last) ~= "number" or index < last
-		return true, active[slot]
+	local last = if to == "$" then total
+		elseif type(to) == "number" then to
+		elseif to.plus then index + to.plus
+		else nil
+	-- A closing pattern is looked for from the next line. A line already reached
+	-- closes the range here: /a/,2 from line 3 is line 3.
+	if last then
+		state.active[slot] = if index < last then last else false
+		return true, index < last
 	end
-	return false, false
+	state.active[slot] = true
+	return true, true
 end
 
 
 return {
 	parseSedCommand = parseSedCommand,
 	splitSedScript = splitSedScript,
+	linkSedCommands = linkSedCommands,
 	sedSelects = sedSelects,
 	substitute = substitute,
 	ESCAPES = ESCAPES,

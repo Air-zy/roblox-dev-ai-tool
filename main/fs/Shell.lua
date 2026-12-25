@@ -100,6 +100,7 @@ local tokenize = Syntax.tokenize
 export type FlagSpec = {
 	bool: string?,
 	value: string?,
+	suffix: string?, -- takes only a value glued to it, as in -i.bak
 	long: { [string]: string }?,
 	why: { [string]: string }?,
 }
@@ -107,7 +108,7 @@ export type FlagSpec = {
 -- Render a spec for an error message: "-c -l -n --include".
 local function flagNames(spec: FlagSpec): string
 	local names: { string } = {}
-	for char in ((spec.bool or "") .. (spec.value or "")):gmatch(".") do
+	for char in ((spec.bool or "") .. (spec.value or "") .. (spec.suffix or "")):gmatch(".") do
 		names[#names + 1] = "-" .. char
 	end
 	table.sort(names)
@@ -253,6 +254,12 @@ local function partition(argv: { string }, spec: FlagSpec?):
 					end
 					record(flag, value)
 					rest = ""
+				elseif s.suffix and s.suffix:find(char, 1, true) then
+					-- Letters are more flags: `-ie` is -i and -e here, and in GNU a copy
+					-- named `filee`.
+					local glued = rest:match("^[^%a].*")
+					record(flag, glued)
+					rest = glued and "" or rest
 				elseif not checked or (s.bool and s.bool:find(char, 1, true)) then
 					record(flag, nil)
 				else
@@ -671,10 +678,10 @@ local SPECS: { [string]: FlagSpec } = {
 		why = { ["-i"] = NO_PROMPT, ["-I"] = NO_PROMPT },
 	},
 	sed = {
-		bool = "Einrs", value = "e",
-		long = { ["--in-place"] = "bool:-i", ["--quiet"] = "bool:-n", ["--silent"] = "bool:-n",
-			["--regexp-extended"] = "bool:-E", ["--expression"] = "value:-e" },
-		why = { ["-z"] = NO_NUL },
+		bool = "Enrsz", value = "e", suffix = "i",
+		long = { ["--in-place"] = "optval:-i", ["--quiet"] = "bool:-n", ["--silent"] = "bool:-n",
+			["--regexp-extended"] = "bool:-E", ["--expression"] = "value:-e",
+			["--null-data"] = "bool:-z", ["--separate"] = "bool:-s" },
 	},
 	-- -f is a printf format string, and seq does not take one. Named rather than
 	-- silently dropped, with the two spellings that do the same: -w for the
@@ -3976,102 +3983,178 @@ end
 -- f1, said nothing about f2 or f3, and returned a success message — a partial
 -- answer shaped exactly like a complete one, on the one command that writes.
 --
--- Range state (`active`) is per call, which is why it is built here rather than
--- threaded in: under -i and -s a `/start/,/end/` range left open at the end of one
--- file must not select the beginning of the next. Without them sed reads every
--- file as one stream, and the handler passes it as one.
+-- Range state and the hold space are per call: under -i and -s a `/start/,/end/`
+-- range left open at the end of one file must not select the beginning of the next.
+-- Without them sed reads every file as one stream, and the handler passes it as one.
 --
--- Returns nil plus a message on failure. The third value is `q`, which quits sed
--- entirely rather than just the file it fired in.
-local function applySed(commands: { SedCommand }, lines: { string }, quiet: boolean):
-	(string?, string?, boolean)
-	local quitAll = false
+-- Returns the lines to print, and the status `q` gave, which quits sed entirely
+-- rather than just the file it fired in. Raises what stops it: nothing is written.
+local MAX_SED_SECONDS = 20
+local MAX_SED_SPACE = 30000000
+
+local function applySed(commands: { SedCommand }, lines: { string }, quiet: boolean,
+	delimiter: string): ({ string }, number?)
 	local out: { string } = {}
-	local active: { [number]: boolean } = {}
+	local after: { string } = {} -- what a and r print once the next line is read
+	local state: any = { active = {}, last = nil }
+	local at, total = 0, #lines
+	-- Kept in the pieces N, G and H add, and joined when something looks: `:a;N;$!ba`
+	-- would otherwise copy everything read so far once a line.
+	local space: { string }, hold: { string } = {}, { "" }
+	local function joined(pieces: { string }): string
+		if #pieces > 1 then
+			local text = table.concat(pieces, delimiter)
+			if #text > MAX_SED_SPACE then
+				error("the text it is holding keeps growing, so it was stopped — check the loop", 0)
+			end
+			table.clear(pieces)
+			pieces[1] = text
+		end
+		return pieces[1]
+	end
+	local function current(): string
+		return joined(space)
+	end
+	local function flush()
+		table.move(after, 1, #after, #out + 1, out)
+		table.clear(after)
+	end
+	local steps, started, breathe = 0, os.clock(), Fs.breather()
+	local replaced, again = false, false
+	local quit: number? = nil
 
-	for index, line in ipairs(lines) do
-		local text = line
-		local deleted = false
-		local after: { string } = {} -- only `a` waits for the end of the cycle
-		local quit = false
-
-		for slot, command in ipairs(commands) do
-			local selected, more = sedSelects(command, index, text, #lines, active, slot)
+	while again or at < total do
+		if not again then
+			at += 1
+			space, replaced = { lines[at] }, false
+		end
+		again = false
+		local slot, deleted = 1, false
+		while slot <= #commands do
+			steps += 1
+			if steps % 1024 == 0 then
+				if os.clock() - started > MAX_SED_SECONDS or #out > 1000000 then
+					error("still running, so it was stopped — check the loop", 0)
+				end
+				breathe()
+			end
+			local command = commands[slot]
+			local name, args = command.name, command.args
+			local selected, more = sedSelects(command, at, current, total, state, slot)
+			if command.negate then
+				selected, more = not selected, false
+			end
+			slot += 1
 			if not selected then
+				if name == "{" then
+					slot = command.jump :: number
+				end
 				continue
 			end
-			local name = command.name
 			if name == "s" then
-				local args = command.args
-				-- The pattern compiled at parse time, so a bad one was refused
-				-- before any line ran. What is left to go wrong is the step
-				-- budget, which aborts the whole substitution rather than leaving
-				-- the file half-rewritten.
-				local ok, res, changed = pcall(substitute, args.program, text,
-					args.replacement, args.global, args.occurrence)
-				if not ok then
-					return nil, Regex.isBudget(res)
-						and "that pattern is too expensive to run — anchor it, or replace a " ..
-							"nested quantifier like (a+)+ with a single one"
-						or tostring(res)
+				local program = args.program or state.last
+				if not program then
+					error("an empty pattern means the last one used, and there is none yet", 0)
 				end
-				text = res
-				-- `p` prints the line only when the substitution actually fired.
-				-- With -n that is the whole output, which is what makes
-				-- `sed -n 's/x/y/p'` mean "show me just the changed lines".
-				if args.print and (changed :: number) > 0 then
-					out[#out + 1] = text
+				state.last = program
+				local text, changed = substitute(program, current(), args.replacement,
+					args.global, args.occurrence)
+				if changed > 0 then
+					space, replaced = { text }, true
+					-- `p` prints the line only when the substitution actually fired.
+					-- With -n that is the whole output, which is what makes
+					-- `sed -n 's/x/y/p'` mean "show me just the changed lines".
+					if args.print then
+						out[#out + 1] = text
+					end
 				end
 			elseif name == "y" then
-				local args = command.args
-				local from = expandTrSet(args.pattern)
-				local to = expandTrSet(args.replacement)
-				if #from ~= #to then
-					return nil, "y/// needs both sets to be the same length"
-				end
-				text = text:gsub(".", function(c)
-					local at = from:find(c, 1, true)
-					return at and to:sub(at, at) or c
-				end)
+				space = { (current():gsub(".", args)) }
 			elseif name == "d" then
+				deleted = true
+				break
+			elseif name == "D" then
+				local cut = current():find(delimiter, 1, true)
+				if cut then
+					space, again = { current():sub(cut + 1) }, true
+				end
 				deleted = true
 				break
 			elseif name == "p" then
 				-- Without -n every line prints anyway, so an explicit p doubles it
 				-- which is exactly what `sed p` does.
-				out[#out + 1] = text
+				out[#out + 1] = current()
+			elseif name == "P" then
+				out[#out + 1] = current():sub(1, (current():find(delimiter, 1, true) or 0) - 1)
 			elseif name == "=" then
-				out[#out + 1] = tostring(index)
+				out[#out + 1] = tostring(at)
 			elseif name == "a" then
-				after[#after + 1] = command.args
+				after[#after + 1] = args
+			elseif name == "r" then
+				table.move(args, 1, #args, #after + 1, after)
 			elseif name == "i" then
-				out[#out + 1] = command.args
+				out[#out + 1] = args
 			elseif name == "c" then
 				-- Replaces the range as a whole and ends the cycle, printing even
 				-- under -n. Setting `text` put the replacement in once per line.
 				if not more then
-					out[#out + 1] = command.args
+					out[#out + 1] = args
 				end
 				deleted = true
 				break
-			elseif name == "q" then
-				quit = true
+			elseif name == "n" or name == "N" then
+				-- With no line left GNU prints what it has and stops.
+				if at == total then
+					break
+				end
+				if name == "n" and not quiet then
+					out[#out + 1] = current()
+				end
+				flush()
+				at += 1
+				if name == "n" then
+					space = { lines[at] }
+				else
+					space[#space + 1] = lines[at]
+				end
+				replaced = false
+			elseif name == "g" then
+				space = { joined(hold) }
+			elseif name == "G" then
+				space[#space + 1] = joined(hold)
+			elseif name == "h" then
+				hold = { current() }
+			elseif name == "H" then
+				hold[#hold + 1] = current()
+			elseif name == "x" then
+				space, hold = hold, space
+			elseif name == "b" or name == "t" and replaced or name == "T" and not replaced then
+				slot = command.jump :: number
+			elseif name == "q" or name == "Q" then
+				quit = args
+				if name == "Q" then
+					deleted = true
+					table.clear(after)
+				end
 				break
+			end
+			if name == "t" or name == "T" then
+				replaced = false
 			end
 		end
 
 		if not deleted and not quiet then
-			out[#out + 1] = text
+			out[#out + 1] = current()
 		end
-		for _, extra in ipairs(after) do
-			out[#out + 1] = extra
+		-- D goes round again without reading, so what a queued waits.
+		if not again then
+			flush()
 		end
 		if quit then
-			quitAll = true
 			break
 		end
 	end
-	return endLines(out), nil, quitAll
+	return out, quit
 end
 
 HANDLERS.sed = function(self, argv, stdin)
@@ -4101,8 +4184,19 @@ HANDLERS.sed = function(self, argv, stdin)
 		end
 		commands[#commands + 1] = command
 	end
-	if #commands == 0 then
-		return fail("sed", "requires an expression, e.g. s/old/new/ or -n '10,40p'")
+	local linkErr = Sed.linkSedCommands(commands)
+	if linkErr then
+		return fail("sed", linkErr)
+	end
+	-- Read before anything runs. GNU says nothing about an r file that is not there.
+	for _, command in ipairs(commands) do
+		if command.name == "r" then
+			local source, err = inputs(self, command.args ~= "/dev/stdin" and { command.args } or {}, stdin)
+			if not source then
+				return fail("sed", err)
+			end
+			command.args = splitLines(source[1].text)
+		end
 	end
 
 	-- Globbed, and only from firstFile: operand one is the SCRIPT, and `sed -i
@@ -4118,6 +4212,8 @@ HANDLERS.sed = function(self, argv, stdin)
 	if flags["-i"] and #files == 0 then
 		return fail("sed", "-i edits a file in place, so it needs a file operand")
 	end
+	-- -i.bak keeps a copy under that name.
+	local suffix = values["-i"] and values["-i"][1]
 	-- Real sed would happily truncate a file to a printed range. That is a
 	-- destructive reading of a flag combination whose whole purpose is to read,
 	-- so it is refused rather than performed.
@@ -4147,22 +4243,49 @@ HANDLERS.sed = function(self, argv, stdin)
 	if stopped then complain("sed", stopped) end
 
 	local quiet = flags["-n"] == true
-	local streams: { { path: string?, lines: { string } } } = {}
+	rawOutput = flags["-z"] == true
+	-- -z reads up to a NUL, so a script is one line and s/a\nb/c/ can cross its lines.
+	local ended = false
+	local function render(lines: { string }): string
+		if flags["-z"] then
+			return table.concat(lines, "\0") .. (ended and #lines > 0 and "\0" or "")
+		end
+		return endLines(lines)
+	end
+	local streams: { { path: string?, lines: { string }, text: string } } = {}
 	for _, source in ipairs(sources) do
-		local lines = splitLines(source.text)
+		local lines
+		if flags["-z"] then
+			ended = source.text:sub(-1) == "\0"
+			lines = source.text == "" and {} or (ended and source.text:sub(1, -2) or source.text):split("\0")
+		else
+			lines = splitLines(source.text)
+		end
 		if #streams == 0 or flags["-i"] or flags["-s"] then
-			streams[#streams + 1] = { path = source.path, lines = lines }
+			streams[#streams + 1] = { path = source.path, lines = lines, text = source.text }
 		else
 			table.move(lines, 1, #lines, #streams[1].lines + 1, streams[1].lines)
 		end
 	end
 	local parts: { { path: string?, body: string } } = {}
 	for _, source in ipairs(streams) do
-		local result, applyErr, quit = applySed(commands, source.lines, quiet)
-		if not result then
-			return fail("sed", applyErr)
+		local ran, printed: any, quit = pcall(applySed, commands, source.lines, quiet,
+			flags["-z"] and "\0" or "\n")
+		if not ran then
+			return fail("sed", Regex.isBudget(printed)
+				and "that pattern is too expensive to run — anchor it, or replace a " ..
+					"nested quantifier like (a+)+ with a single one"
+				or tostring(printed))
 		end
+		local result = render(printed)
 		if flags["-i"] then
+			if suffix then
+				local kept, keepErr = self:write(source.path .. suffix, source.text)
+				if not kept then
+					return fail("sed", tostring(source.path) .. suffix .. ": " .. tostring(keepErr))
+				end
+				parts[#parts + 1] = { path = source.path, body = kept .. "\n" }
+			end
 			-- Through :write, so the substitution lands in one undo record like every
 			-- other mutation rather than being the one edit Ctrl+Z cannot reach.
 			local wrote, writeErr = self:write(source.path, result)
@@ -4176,6 +4299,7 @@ HANDLERS.sed = function(self, argv, stdin)
 			parts[#parts + 1] = { path = source.path, body = result }
 		end
 		if quit then
+			exitStatus = quit
 			break
 		end
 	end
@@ -7482,7 +7606,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 	-- a flag that is actually accepted, produces exactly that shape of silence,
 	-- so it is checked here rather than trusted to review.
 	for name, spec in pairs(SPECS) do
-		local declared = (spec.bool or "") .. (spec.value or "")
+		local declared = (spec.bool or "") .. (spec.value or "") .. (spec.suffix or "")
 		for letter in declared:gmatch(".") do
 			if spec.why and spec.why["-" .. letter] then
 				return false, string.format(

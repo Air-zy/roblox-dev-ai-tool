@@ -89,6 +89,7 @@ table is pinned by a test — see **Verification**.
 | `test`/`[` | `]` required; `!` chains; `-eq` on a non-number is an error, not a false — as bash has it. |
 | `cd` | Silent. `PWD` and `OLDPWD` are ordinary exported variables it maintains; `cd -` reads `$OLDPWD` and prints where it landed. |
 | `find` | `-delete` and `-exec` bind to the `-o` branch they were written in, and the first matching branch claims the node. `-delete` unlinks and refuses a non-empty directory, as `rmdir` does. |
+| `sed` | GNU's, with `-n -E -i[.bak] -s -z -e`: `s y d D p P n N g G h H x a i c r = q Q`, `{ }`, labels with `b t T`, `!`, `0,/x/`, `/x/I`, `\,x,`, `1~2`, `/x/,+3`, `//` for the last pattern, `\U \L \u \l \E` and `\x27`. A script that never ends is stopped after 20 seconds, before anything is written. |
 | `seq` | GNU decimal inference, `first + i*step` (never an accumulator), `-w` pads after the sign. |
 | `xargs` | `-0 -d -n -L -I -r -t -a -P`, its own quoting rules, and its statuses: 123 when a run failed, 124 after a 255, 127 when there is no such command. What it starts reads nothing. `-P` is accepted and runs them one at a time. |
 | `tee` | `-a`; `/dev/stdout` and `/dev/stderr` as targets, here and after `>`. |
@@ -244,6 +245,9 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `tr -cd '[:print:]'` deleted everything and `[:blank:]` was read as letters; `tr -s a b` took `b` for a file | both classes, and two sets with `-s` |
 | `cat -n x y` numbered each file from 1 | one stream |
 | `sed s/a/b/ x y` put `head`'s `==> x <==` between files and restarted line numbers and `$` in each | one stream, as GNU; `-i` and `-s` still go file by file |
+| `sed '0,/x/s//y/'`, the way to change only the first match, changed nothing, and `/x/s//y/` put `y` at the start of the line | an empty pattern is the last one used, and `0,/x/` can end on line 1 |
+| `sed 's/x/\u&/'` and `\x27` came out as the letters; `y/a-z/A-Z/` changed every letter; `1dfoo` and `pp` ran; `q5` exited 0 | as GNU |
+| `.*` over about 20 000 characters ended in `stack overflow` | one repeated character is a loop |
 | `find -name '[ab]*'` and `'a\*'` read the bracket and the backslash as text and found nothing | the shell's own glob matcher |
 | `${x:-"a b"}` split at the space, `${1+"$@"}` split arguments, and `"${x:-'a'}"` lost its quotes | the word is read in place, with its own quoting |
 | `${@-x}` with no arguments gave nothing; `x=$@` joined with `IFS`, and `IFS=; f $@` passed one argument | no arguments counts as unset; joined by spaces; one word each |
@@ -382,6 +386,8 @@ is the one handler that can report output and an error together (see
   `(( ))` do not.
 - `declare -A m` and `declare -a a` start empty on a new line, whatever an earlier
   one left there. Other variables outlive theirs.
+- `sed`: `w`, `W`, `R`, `e`, `F`, `l`, `z`, `/x/,~4` and the `M` flag. An `r` file that is
+  missing is an error before anything runs, where GNU says nothing.
 - `>(cmd)`.
 - `read -n` and `-t`; `bash -x`; `xargs -p`, `-s` and `-E`. Each is refused by name.
 - Base-N arithmetic literals: `$((2#101))`, `$((16#ff))`. Decimal, `0x` and
@@ -575,7 +581,8 @@ say which commands are capable of it, not which one did it.
 
 ### Regex engine
 
-Backtracking with continuations, `MAX_STEPS = 200000` per line. Marked
+Backtracking with continuations, `MAX_STEPS = 200000` per line, or 16 a character for
+one over 12 500 long. Marked
 `ponytail:` — a legitimate but expensive pattern is refused rather than served
 slowly; the upgrade path (Thompson NFA) is linear but cannot do backreferences,
 which is why every real grep still ships a backtracker. Correct call.
@@ -718,7 +725,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 236 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 241 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

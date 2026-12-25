@@ -25,7 +25,8 @@ local Regex = {}
 -- classic: and Luau cannot preempt a running chunk, so an unbounded matcher
 -- does not run slowly, it freezes Studio outright. That is the same hazard the
 -- `run` tool documents against its missing timeout, except here it would fire on
--- an ordinary grep. The budget is per find() call over one line.
+-- an ordinary grep. The budget is per find() call over one line, and grows with
+-- one long enough to need it, which a whole file is to `sed -z`.
 --
 -- ponytail: a step cap rather than a linear-time engine. Ceiling: a legitimate
 -- but very expensive pattern is refused rather than served slowly. The upgrade
@@ -33,6 +34,7 @@ local Regex = {}
 -- cannot do backreferences either, which is why every real grep still ships a
 -- backtracker.
 local MAX_STEPS = 200000
+local STEPS_PER_CHARACTER = 16
 
 -- Character classes
 -- Sets are plain lookup tables keyed by the character. Built once at compile
@@ -507,9 +509,69 @@ local function isWordAt(subject: string, index: number): boolean
 	return WORD[subject:sub(index, index)] == true
 end
 
+-- A repeat of one character, which is nearly every repeat there is. Counted in a loop:
+-- a call for each character runs out of stack when `.*` meets a whole file.
+local function repeatOne(state: any, node: Node, pos: number, cont: (number) -> number?): number?
+	local subject, body = state.subject, node.body
+	local kind, char, set, negate = body.kind, body.char, body.set, body.negate
+	if kind == "char" and state.ignoreCase then
+		char = char:lower()
+	end
+	local function fits(at: number): boolean
+		if at > #subject then
+			return false
+		elseif kind == "any" then
+			return true
+		end
+		local got = subject:sub(at, at)
+		if kind == "class" then
+			return (set[got] == true) ~= negate
+		end
+		return got == char or state.ignoreCase and got:lower() == char
+	end
+	local function spend(steps: number)
+		state.steps += steps
+		if state.steps > state.limit then
+			error("REGEX_BUDGET", 0)
+		end
+	end
+
+	local count = 0
+	local wanted = if node.lazy then node.min else node.max
+	if kind == "any" then
+		count = math.min(wanted, #subject - pos + 1)
+	else
+		while count < wanted and fits(pos + count) do
+			count += 1
+		end
+	end
+	spend(1 + count // 8)
+	if count < node.min then
+		return nil
+	end
+	while true do
+		local done = cont(pos + count)
+		if done then
+			return done
+		end
+		spend(1)
+		if node.lazy then
+			if count >= node.max or not fits(pos + count) then
+				return nil
+			end
+			count += 1
+		else
+			if count == node.min then
+				return nil
+			end
+			count -= 1
+		end
+	end
+end
+
 local function matchRepeat(state: any, node: Node, pos: number, count: number, cont: (number) -> number?): number?
 	state.steps += 1
-	if state.steps > MAX_STEPS then
+	if state.steps > state.limit then
 		error("REGEX_BUDGET", 0)
 	end
 
@@ -559,7 +621,7 @@ end
 
 function matchNode(state: any, node: Node, pos: number, cont: (number) -> number?): number?
 	state.steps += 1
-	if state.steps > MAX_STEPS then
+	if state.steps > state.limit then
 		error("REGEX_BUDGET", 0)
 	end
 	local kind = node.kind
@@ -613,6 +675,10 @@ function matchNode(state: any, node: Node, pos: number, cont: (number) -> number
 		end
 		return nil
 	elseif kind == "repeat" then
+		local one = node.body.kind
+		if one == "char" or one == "any" or one == "class" then
+			return repeatOne(state, node, pos, cont)
+		end
 		return matchRepeat(state, node, pos, 0, cont)
 	elseif kind == "group" then
 		if not node.index then
@@ -762,7 +828,8 @@ function Program:find(subject: string, init: number?): (number?, number?, { stri
 
 	-- One state for the whole scan, so the step budget covers every start
 	-- position rather than resetting and letting the total run away.
-	local state = { subject = subject, caps = {}, steps = 0, ignoreCase = self.ignoreCase }
+	local state = { subject = subject, caps = {}, steps = 0, ignoreCase = self.ignoreCase,
+		limit = math.max(MAX_STEPS, #subject * STEPS_PER_CHARACTER) }
 	local last = self.anchored and from or #subject + 1
 	for start = from, last do
 		table.clear(state.caps)
@@ -825,10 +892,11 @@ function Regex.escape(text: string): string
 	return (text:gsub("[%^%$%(%)%.%[%]%*%+%-%?%{%}%|\\]", "\\%0"))
 end
 
--- True when the error raised out of a match was the step budget rather than a
--- genuine fault. Callers turn it into a message naming the pattern.
+-- True when the error raised out of a match was the step budget, or a repeated group
+-- too deep for the stack, rather than a genuine fault. Callers turn it into a message naming the pattern.
 function Regex.isBudget(err: any): boolean
-	return tostring(err):find("REGEX_BUDGET", 1, true) ~= nil
+	local text = tostring(err)
+	return text:find("REGEX_BUDGET", 1, true) ~= nil or text:find("stack overflow", 1, true) ~= nil
 end
 
 Regex.MAX_STEPS = MAX_STEPS
