@@ -736,6 +736,7 @@ function Fs.carriesExtension(name: string): boolean
 	local extension = name:match("%.([^./]+)$")
 	return extension ~= nil and extension ~= "luau" and extension ~= "lua"
 		and (name:sub(1, 1) == "." or FILE_EXTENSIONS[extension:lower()] == true
+			or name:find("^tmp%.%w%w%w%w%w%w%w%w%w%w$") ~= nil -- mktemp's
 			or name:find("%.luau?%.") ~= nil)
 end
 

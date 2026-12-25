@@ -631,6 +631,23 @@ function Regression.run(Terminal, Shell)
 		end
 		term:shell("rm one.txt two.txt")
 
+		-- /tmp is there without being made, and what a script does with it.
+		file("sorted.sh", 'set -euo pipefail\ntmp=$(mktemp)\ntrap \'rm -f "$tmp"\' EXIT\nsort "$1" > "$tmp"\n'
+			.. 'cmp -s "$tmp" "$1" && echo sorted || { echo unsorted; exit 1; }\n')
+		check("seq 3 > s.txt; bash sorted.sh s.txt 2>/dev/null; echo $?; printf '2\\n1\\n' > s.txt; bash sorted.sh s.txt 2>/dev/null; echo $?",
+			"sorted\n0\nunsorted\n1")
+		check("[ -d /tmp ] && echo dir; mktemp -u | sed 's/[A-Za-z0-9]\\{10\\}$/R/'; f=$(mktemp -t q.XXXX.txt); echo ${#f} ${f##*.}; echo hi > \"$f\"; cat \"$f\"; ls /tmp | grep -c '^q[.]....[.]txt$'; rm \"$f\" 2>/dev/null; d=$(mktemp -d); [ -d \"$d\" ] && rm -r \"$d\" 2>/dev/null; mktemp x 2>/dev/null; echo $?",
+			"dir\n/tmp/tmp.R\n15 txt\nhi\n1\n2")
+		check("printf 'b a\\n' > list; cat list; bash sorted.sh list 2>/dev/null", "b a\nsorted")
+		contains("printf 'local =' > broken.luau", "syntax error")
+		term:shell("rm sorted.sh s.txt list broken.luau")
+		-- The write tool makes the folders on the way, the shell does not.
+		contains("echo x > no/such/f.txt", "mkdir -p no/such")
+		assert(term:write("no/such/f.txt", "x\n", true))
+		check("cat no/such/f.txt; echo y > no/g.txt; ls no", "x\ng.txt\nsuch")
+		assert(not term:write("/nosuch/a/f.txt", "x\n", true), "write made a folder beside the services")
+		term:shell("rm -r no")
+
 		-- The same for find, ls and grep, whose cap is 100 rows, and for what find
 		-- does to its results. A note says what a plain read left out.
 		term:shell("mkdir -p many; cd many")

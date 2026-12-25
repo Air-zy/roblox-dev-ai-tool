@@ -62,13 +62,26 @@ function Terminal.new(startInstance: Instance?)
 end
 
 -- The cwd is the only per-terminal state; path resolution itself is stateless.
+-- /tmp is the scratch folder in ServerStorage. It is always there, as it is on any
+-- machine, so naming it makes it. A child of the root really called tmp wins.
+local function scratch(path: string): string
+	if path ~= "/tmp" and path:sub(1, 5) ~= "/tmp/" or game:FindFirstChild("tmp") then return path end
+	local storage = game:GetService("ServerStorage")
+	if not storage:FindFirstChild("tmp") then
+		local folder = Instance.new("Folder")
+		folder.Name = "tmp"
+		folder.Parent = storage
+	end
+	return "/ServerStorage" .. path
+end
+
 function Terminal:resolve(path: string?): (Instance?, string?, string?)
 	local file = self.files and self.files[path] -- a <(cmd) or -, see ShellRuntime
 	if file then
 		if path == "-" then self.stdinRead = true end
 		return file
 	end
-	return Fs.resolve(self.cwd, path)
+	return Fs.resolve(self.cwd, path and scratch(path))
 end
 
 -- The destructive boundary. Every method that changes the DataModel routes its
@@ -611,16 +624,28 @@ end
 -- to be two copies of the same six lines, which is how `write` came to be the
 -- one that failed on a path `>` would have created.
 --
--- The PARENT must already exist. `mkdir -p` is one command away, and
--- materialising folders silently is how a typo'd path becomes a new tree
--- instead of an error.
-function Terminal:ensureScript(path: string): (Instance?, string?)
+-- For the shell the PARENT must already exist, as in bash: `mkdir -p` is one
+-- command away, and materialising folders silently is how a typo'd path becomes a
+-- new tree instead of an error. The write tool passes `parents` and makes them,
+-- as Claude Code's does (seen in 2.1.358): its content is long, and refusing had a
+-- model send three files twice. Never at the root, where only services live.
+function Terminal:ensureScript(path: string, parents: boolean?): (Instance?, string?)
 	local existing = self:resolve(path)
 	if existing then
 		return existing, nil
 	end
 	local parentPath, leaf = splitPath(path)
 	local parent, parentErr = self:resolve(parentPath)
+	local missing: { string } = {}
+	if not parent and parents then
+		local above, folder = parentPath, ""
+		while not parent and above and above:find("[^/]") do
+			above, folder = splitPath((above:gsub("/+$", "")))
+			if folder ~= "." then table.insert(missing, 1, folder) end
+			parent = self:resolve(above)
+		end
+		if parent == game or table.find(missing, "..") or parent and self.files and parent == self.files[above] then parent = nil end
+	end
 	if not parent then
 		-- The policy above, carried to the one call that hit it. Bare, this came
 		-- back as `no child named "my" in /Workspace`, which is true and answers a
@@ -640,6 +665,12 @@ function Terminal:ensureScript(path: string): (Instance?, string?)
 	end
 	local class, name = Fs.classFor(leaf)
 	return withUndo("agent: create " .. name, function()
+		for _, folder in ipairs(missing) do
+			local made = Instance.new("Folder")
+			made.Name = folder
+			made.Parent = parent
+			parent = made
+		end
 		local inst = Instance.new(class)
 		inst.Name = name
 		inst.Parent = parent
@@ -763,14 +794,14 @@ local function capture(inst: Instance, before: string, after: string, kind: stri
 	captureAt(inst, instancePath(inst), displayName(inst), before, after, kind)
 end
 -- write: replace a script's entire source, creating the script if it is missing.
-function Terminal:write(path: string?, content: string?): (string?, string?)
+function Terminal:write(path: string?, content: string?, parents: boolean?): (string?, string?)
 	if content == nil then
 		return nil, "write requires content"
 	end
 	local target, err, refused = unique(self, path, "write")
 	local created = false
 	if not target and not refused and path and path ~= "" then
-		target, err = self:ensureScript(path)
+		target, err = self:ensureScript(path, parents)
 		created = target ~= nil
 	end
 	if not target then return nil, err end

@@ -7,7 +7,8 @@ local Builtins = require(script.Parent:WaitForChild("ShellBuiltins"))
 local Runtime = {}
 
 Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit", "set", "shift", "eval",
-	"declare", "typeset", "readonly", "shopt", "type", "let", "mapfile", "readarray", "xargs", "tee", "bash", "sh" }
+	"declare", "typeset", "readonly", "shopt", "type", "let", "mapfile", "readarray", "xargs", "tee", "bash", "sh",
+	"source", ".", "trap", "env", "timeout" }
 -- Output is an ordered list of { fd, text } chunks rather than one stdout string
 -- and one stderr string. Two strings cannot record that `echo a; cat missing;
 -- echo b` wrote a, then the error, then b: replaying them stream by stream put
@@ -35,17 +36,20 @@ local function errorResult(err: any): any return result("", 2, "bash: " .. tostr
 local OPTIONS = { e = "errexit", u = "nounset", errexit = "errexit", nounset = "nounset", pipefail = "pipefail" }
 -- shopt's, which last a line as well.
 local SHOPTS = { dotglob = true, extglob = true, globstar = true, nullglob = true }
+local SIGNALS = {}
+for word in ("HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM CHLD CONT STOP TSTP TTIN TTOU WINCH 1 2 3 6 9 13 14 15"):gmatch("%S+") do SIGNALS[word] = true end
 local KEYWORDS = {}
 for word in ("if then elif else fi for while until do done case esac in function { } ! [[ ]]"):gmatch("%S+") do KEYWORDS[word] = true end
 -- What bash runs from a file, for `type -t`. Everything else here is built in there too.
 local FILES = {}
-for word in ("awk basename bash cat chmod cmp column comm cp curl cut diff dirname du egrep fgrep file find git grep head ln ls md5sum mkdir mv nl paste rev rm rmdir sed seq sh sha1sum sha256sum shuf sort stat tac tail tee touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
+for word in ("awk basename bash cat chmod cmp column comm cp curl cut diff dirname du egrep env fgrep file find git grep head ln ls md5sum mkdir mktemp mv nl paste rev rm rmdir sed seq sh sha1sum sha256sum shuf sort stat tac tail tee timeout touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
 -- [[ ]]'s operators, by how their right side is read.
 local MATCHING = { ["="] = true, ["=="] = true, ["!="] = true }
 local ARITHMETIC = { ["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true }
 -- What only means something to the shell it is typed in, so xargs cannot start it.
 local INTERNAL = { cd = true, read = true, export = true, unset = true, ["local"] = true, ["return"] = true,
 	["break"] = true, ["continue"] = true, exit = true, set = true, shift = true, eval = true, command = true,
+	source = true, ["."] = true, trap = true,
 	declare = true, typeset = true, readonly = true, shopt = true, type = true, let = true, mapfile = true, readarray = true }
 local function validName(name: string): boolean return name:match("^[%a_][%w_]*$") ~= nil end
 
@@ -83,11 +87,13 @@ end
 -- are in bash: `PWD=/fake` changes what `$PWD` reads without moving the shell,
 -- and the next cd puts the real path back. Nothing outside the shell moves the
 -- cwd, so the seed here cannot go stale.
+local VERSION = { "3", "0", "1", "release", "x86_64-pc-linux-gnu" } -- after element 0, the 5
 local function initialState(terminal: any): any
-	return { vars = { HOME = "/", PWD = terminal:pwd() }, exported = { HOME = true, PWD = true },
+	return { vars = { HOME = "/", PWD = terminal:pwd(), BASH_VERSION = "5.3.0(1)-release", BASH_VERSINFO = "5" },
+		exported = { HOME = true, PWD = true },
 		-- kinds: "map" and "integer", from declare -A and -i. fixed: readonly. fresh: what
 		-- this line has declared.
-		arrays = {}, kinds = {}, fixed = {}, fresh = {},
+		arrays = { BASH_VERSINFO = table.clone(VERSION) }, kinds = {}, fixed = {}, fresh = {},
 		functions = {}, args = {}, status = 0, locals = {}, options = {} }
 end
 
@@ -115,7 +121,7 @@ local function fork(terminal: any): any
 		vars = table.clone(old.vars), arrays = table.clone(old.arrays), kinds = table.clone(old.kinds),
 		fixed = table.clone(old.fixed), fresh = table.clone(old.fresh), exported = table.clone(old.exported), functions = table.clone(old.functions),
 		args = table.clone(old.args), status = old.status, locals = {}, options = table.clone(old.options),
-		name = old.name,
+		name = old.name, sourcing = old.sourcing,
 	}
 	-- Function context crosses a fork: `local` and `return` are still valid in a
 	-- subshell, a pipeline stage or a substitution written inside a function.
@@ -596,6 +602,86 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			evals -= 1
 			return answer
 		end
+		if cmd == "source" or cmd == "." then
+			local path = argv[2]
+			if not path then return errorResult(cmd .. ": filename argument required") end
+			local body, err = api.read(terminal, path)
+			if not body then return result("", 1, "bash: " .. path .. ": " .. tostring(err) .. "\n") end
+			local ok, list = pcall(Syntax.parse, body)
+			if not ok then return errorResult(path .. ": " .. tostring(list)) end
+			if evals >= 32 then return errorResult(cmd .. " depth exceeds 32") end
+			-- Arguments of its own only when it is given some.
+			local args = state.args
+			if argv[3] then state.args = table.move(argv, 3, #argv, 1, {}) end
+			evals += 1; state.sourcing = (state.sourcing or 0) + 1
+			local answer = #list == 0 and result() or runList(list, stream)
+			evals -= 1; state.sourcing -= 1
+			if argv[3] then state.args = args end
+			if answer.flow == "return" then answer.flow = nil end
+			return answer
+		end
+		if cmd == "trap" then
+			local at = argv[2] == "--" and 3 or 2
+			if not argv[at] or argv[at] == "-p" then
+				return result(state.trap and "trap -- '" .. state.trap:gsub("'", "'\\''") .. "' EXIT\n" or "")
+			end
+			local action, names = argv[at], table.move(argv, at + 1, #argv, 1, {})
+			if #names == 0 then action, names = "-", { action } end
+			for _, name in ipairs(names) do
+				local signal = name:upper():gsub("^SIG", "")
+				if signal == "EXIT" or signal == "0" then state.trap = action ~= "-" and action or nil
+				elseif signal == "ERR" or signal == "DEBUG" or signal == "RETURN" then
+					return result("", 1, "bash: trap: " .. signal .. " is not supported here, only EXIT\n")
+				elseif not SIGNALS[signal] then
+					return result("", 1, "bash: trap: " .. name .. ": invalid signal specification\n")
+				end -- Nothing here sends a signal, so what one would do never happens.
+			end
+			return result()
+		end
+		if cmd == "env" or cmd == "timeout" then
+			local at, child = 2, fork(terminal)
+			local inner = child.shellState
+			if cmd == "timeout" then
+				while argv[at] and argv[at]:find("^%-.") do
+					if argv[at] == "-k" or argv[at] == "-s" then at += 1 end
+					at += 1
+				end
+				local limit = argv[at] or ""
+				if not limit:find("^%d*%.?%d+[smhd]?$") then return result("", 125, "timeout: invalid time interval '" .. limit .. "'\n") end
+				at += 1
+				-- Everything here has a limit already, and nothing can stop a command from outside.
+				if not argv[at] then return result("", 125, "timeout: requires a command to run\n") end
+			else
+				local function drop(name: string)
+					inner.vars[name], inner.arrays[name], inner.exported[name] = nil, nil, nil
+				end
+				while argv[at] do
+					local word = argv[at]
+					local name, value = word:match("^([%a_][%w_]*)=(.*)$")
+					if name then drop(name); inner.vars[name], inner.exported[name] = value, true
+					elseif word == "-i" or word == "-" then for exported in pairs(inner.exported) do drop(exported) end
+					elseif word == "-u" then at += 1; drop(argv[at] or "")
+					elseif word:find("^%-") then return result("", 125, "env: unsupported option " .. word .. " — env takes -i and -u\n")
+					else break end
+					at += 1
+				end
+				if not argv[at] then
+					local rows = {}
+					for name in pairs(inner.exported) do
+						if inner.vars[name] then rows[#rows + 1] = name .. "=" .. inner.vars[name] .. "\n" end
+					end
+					table.sort(rows)
+					return result(table.concat(rows))
+				end
+			end
+			if INTERNAL[argv[at]] then
+				return result("", 127, cmd .. ": " .. argv[at] .. " is part of the shell, not a command to run — use `sh -c`\n")
+			end
+			inner.functions = {}
+			local words = {}
+			for index = at, #argv do words[#words + 1] = Builtins.quote(argv[index]) end
+			return contained(execute(Syntax.parse(table.concat(words, " ")), child, api, budget, stream, depth + 1, guard > 0))
+		end
 		if cmd == "tee" then
 			local append, at = false, 2
 			while argv[at] and argv[at]:find("^%-.") do
@@ -659,7 +745,10 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 				if not inner.exported[variable] or inner.arrays[variable] then inner.vars[variable] = nil end
 			end
 			inner.arrays, inner.kinds, inner.fixed, inner.fresh = {}, {}, {}, {}
-			inner.functions, inner.locals, inner.options = {}, {}, options
+			inner.functions, inner.locals, inner.options, inner.sourcing = {}, {}, options, nil
+			inner.vars.BASH_VERSION = "5.3.0(1)-release"
+			inner.vars.BASH_VERSINFO, inner.arrays.BASH_VERSINFO = "5", table.clone(VERSION)
+			if source and not inline and name ~= cmd then inner.vars.BASH_SOURCE, inner.arrays.BASH_SOURCE = name, {} end
 			inner.name, inner.args = name, table.move(argv, at + 1, #argv, 1, {})
 			return contained(execute(list, child, api, budget, input, depth + 1, false))
 		end
@@ -723,7 +812,9 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			return result()
 		end
 		if cmd == "return" or cmd == "exit" then
-			if cmd == "return" and #state.locals == 0 then return errorResult("return: only valid in a function") end
+			if cmd == "return" and #state.locals == 0 and (state.sourcing or 0) == 0 then
+				return errorResult("return: only valid in a function or a sourced script")
+			end
 			local code = argv[2] and tonumber(argv[2]) or state.status
 			if #argv > 2 or not code or code % 1 ~= 0 then return errorResult(cmd .. ": requires an integer status") end
 			local r = result("", code % 256); r.flow = cmd; return r
@@ -1150,7 +1241,22 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		last.parts, last.prose = parts, lastProse
 		return last
 	end
-	return runList(ast, input)
+	local answer = runList(ast, input)
+	-- What `trap ... EXIT` left for the end of this shell. It sees the status in $?,
+	-- and the shell keeps that status unless the trap exits with one of its own.
+	local leaving = state.trap
+	state.trap = nil
+	if leaving and leaving ~= "" then
+		state.status = answer.code
+		local ok, list = pcall(Syntax.parse, leaving)
+		local last = ok and #list > 0 and runList(list, input) or not ok and errorResult("exit trap: " .. tostring(list)) or nil
+		if last then
+			if answer.prose and #last.parts > 0 then emit(answer.parts, 1, answer.prose .. "\n", budget); answer.prose = nil end
+			absorb(answer.parts, last, budget)
+			if last.flow == "exit" then answer.code = last.code end
+		end
+	end
+	return answer
 end
 
 -- One command of this module's, for a handler that starts others: find -exec.
@@ -1158,8 +1264,12 @@ function Runtime.call(terminal: any, argv: { string }, api: any): (string, strin
 	local words = {}
 	for index, value in ipairs(argv) do words[index] = Builtins.quote(value) end
 	terminal.shellState = terminal.shellState or initialState(terminal)
+	local state = terminal.shellState
+	local trap = state.trap
+	state.trap = nil -- the line's, not this command's
 	local ran, answer = pcall(execute, Syntax.parse(table.concat(words, " ")), terminal, api,
 		{ steps = 10000, bytes = 0, limit = 4000000 }, { text = "", at = 1 }, 0, false)
+	state.trap = trap
 	if not ran then return "", "bash: " .. tostring(answer) .. "\n", 2 end
 	return text(answer, 1), text(answer, 2), answer.code
 end
@@ -1177,9 +1287,14 @@ function Runtime.run(terminal: any, line: string?, api: any): (string, number)
 	-- a line inside a line.
 	local state = terminal.shellState
 	local options, files, fixed, fresh = state.options, terminal.files, state.fixed, state.fresh
-	state.options, state.fixed, state.fresh = {}, {}, {}
+	state.options, state.fixed, state.fresh, state.sourcing = {}, {}, {}, nil
 	local ran, answer = pcall(execute, ast, terminal, api, { steps = 10000, bytes = 0, limit = 4000000 },
 		{ text = "", at = 1 }, 0, false)
+	-- A line that was stopped still gets to delete its temporary files.
+	if not ran and state.trap then
+		pcall(execute, {}, terminal, api, { steps = 1000, bytes = 0, limit = 4000000 }, { text = "", at = 1 }, 0, false)
+	end
+	state.trap = nil
 	state.options, terminal.files, state.fixed, state.fresh = options, files, fixed, fresh
 	if not ran then terminal.shellState.status = 2; return "bash: " .. tostring(answer), 2 end
 	terminal.shellState.status = answer.code

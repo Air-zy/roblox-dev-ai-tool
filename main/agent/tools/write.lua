@@ -11,7 +11,7 @@ return {
 		required = { "path", "content" },
 	},
 	run = function(term: any, input: { [string]: any }): string
-		local s, err = term:write(input.path, input.content)
+		local s, err = term:write(input.path, input.content, true)
 		return s or ("write: " .. tostring(err))
 	end,
 }

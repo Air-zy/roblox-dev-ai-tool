@@ -35,15 +35,16 @@ design spliced `$(...)` into the raw text *before* tokenizing, which is why it
 had to refuse any substitution output containing `; | & ' " \` — that whole
 class of refusal is gone with the design that caused it.
 
-**81 commands**, from `help`:
+**87 commands**, from `help`:
 
 ```
-: [ awk basename bash break cat cd chmod cmp column comm command continue cp
-curl cut declare diff dirname du echo egrep eval exit export false fgrep
-file find git grep head help let ln local ls mapfile md5sum mkdir mv nl
-paste printf pwd read readarray readonly return rev rm rmdir sed seq set sh
-sha1sum sha256sum shift shopt shuf sort stat tac tail tee test touch tr tree
-true type typeset uniq unset wc wget which whoami xargs
+: [ . awk basename bash break cat cd chmod cmp column comm command continue
+cp curl cut declare diff dirname du echo egrep env eval exit export false
+fgrep file find git grep head help let ln local ls mapfile md5sum mkdir
+mktemp mv nl paste printf pwd read readarray readonly return rev rm rmdir
+sed seq set sh sha1sum sha256sum shift shopt shuf sort source stat tac tail
+tee test timeout touch tr trap tree true type typeset uniq unset wc wget
+which whoami xargs
 ```
 
 Not a filesystem underneath — a DataModel. A "file" is a `LuaSourceContainer`
@@ -95,6 +96,11 @@ table is pinned by a test — see **Verification**.
 | `seq` | GNU decimal inference, `first + i*step` (never an accumulator), `-w` pads after the sign. |
 | `xargs` | `-0 -d -n -L -I -r -t -a -P`, its own quoting rules, and its statuses: 123 when a run failed, 124 after a 255, 127 when there is no such command. What it starts reads nothing. `-P` is accepted and runs them one at a time. |
 | `tee` | `-a`; `/dev/stdout` and `/dev/stderr` as targets, here and after `>`. |
+| `trap` | `EXIT`, in a line, a script and a subshell, with the status in `$?`. It also runs when the line is stopped for taking too long. |
+| `source` / `.` | A script in this shell, with arguments of its own, and `return`. |
+| `env` / `timeout` | `env -i -u NAME=value command`; `timeout` takes the time and runs the command, whose limits are the ones everything here has. |
+| `mktemp` | `-d -u -p -t --suffix`, and a template. |
+| `/tmp` | The scratch folder, `/ServerStorage/tmp`. It is made when it is first named. |
 | `bash` / `sh` | `-c 'commands' name args`, a script by path, or piped commands, with `-e -u -o pipefail`. A shell of its own: exported variables go in, nothing comes out. |
 | NUL-ended names | `find -print0`, `grep -lZ`, `sort -z`, `xargs -0`, `read -d ''`, `tr '\0' '\n'`. |
 | `tac` `rev` `nl` `paste` `comm` | `nl` with `-b a\|t\|n -n -w -s -v -i`; `paste` with `-d` and `-s`, and `paste - - -`; `comm` with `-1 -2 -3`, `--output-delimiter` and its complaint about files that are not sorted. Their other flags are refused by name. |
@@ -382,7 +388,8 @@ is the one handler that can report output and an error together (see
 
 - `set` options other than the three above. `-x` and the rest end the line with
   the reason, where bash would carry on after an invalid one. `-E` is accepted:
-  it extends the ERR trap and there are no traps.
+  it extends the ERR trap, and EXIT is the only trap. The names of signals are
+  accepted by `trap`, and nothing here sends one.
 - `set` options outliving their line. A leftover `-e` would end some later tool
   call at its first empty `grep`. Positional parameters do persist, as variables do.
 - `declare -l`, `-u` and `-n`, and `shopt` options other than those four. Each ends
@@ -731,7 +738,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 245 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 249 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

@@ -768,6 +768,11 @@ local SPECS: { [string]: FlagSpec } = {
 		long = { ["--output-delimiter"] = "value", ["--check-order"] = "bool", ["--nocheck-order"] = "bool" },
 	},
 	md5sum = { why = { ["-c"] = NO_SUM_CHECK, ["--check"] = NO_SUM_CHECK } },
+	mktemp = {
+		bool = "dqtu", value = "p",
+		long = { ["--directory"] = "bool:-d", ["--quiet"] = "bool:-q", ["--dry-run"] = "bool:-u",
+			["--tmpdir"] = "optval:-p", ["--suffix"] = "value" },
+	},
 	nl = {
 		value = "binsvw",
 		long = { ["--body-numbering"] = "value:-b", ["--number-width"] = "value:-w",
@@ -3989,6 +3994,32 @@ HANDLERS.mkdir = function(self, argv)
 	return announce(out)
 end
 
+-- A new empty file or folder under a name nobody has, and that name.
+HANDLERS.mktemp = function(self, argv)
+	local flags, values, operands = parse(argv)
+	if #operands > 1 then return fail("mktemp", "takes one template") end
+	local template = operands[1]
+	local folder = valueOf(values, "-p")
+	if folder == "" or not folder and (not template or flags["-t"]) then folder = "/tmp" end
+	template = (template or "tmp.XXXXXXXXXX") .. (valueOf(values, "--suffix") or "")
+	local head, marks, tail = template:match("^(.-)(XXX+)([^X/]*)$")
+	if not head then return fail("mktemp", string.format("too few X's in template %q", template)) end
+	local letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	for _ = 1, 100 do
+		local path = (folder and folder .. "/" or "") .. head .. marks:gsub("X", function()
+			local at = math.random(#letters)
+			return letters:sub(at, at)
+		end) .. tail
+		if self:resolve(path) then continue end
+		if flags["-u"] then return path end
+		local parentPath, leaf = splitPath(path)
+		local class, name = classFor(leaf)
+		local made, err = self:create(flags["-d"] and "Folder" or class, flags["-d"] and leaf or name, parentPath)
+		return if made then path else fail("mktemp", err)
+	end
+	return fail("mktemp", "every name it tried is taken")
+end
+
 HANDLERS.touch = function(self, argv)
 	local flags, values, operands = parse(argv)
 	-- `touch *.luau` restamps what is already there. A pattern that matches
@@ -6646,6 +6677,7 @@ end
 -- The runtime passes already-expanded argv to the command table and receives
 -- separate data, status and diagnostics. Legacy handlers return line-oriented
 -- text; cat and echo retain their byte semantics at this boundary.
+local untitled: { [Instance]: boolean? } = setmetatable({}, { __mode = "k" }) :: any
 function runtimeApi()
 	return {
 		breathe = Fs.breather(),
@@ -6685,6 +6717,12 @@ function runtimeApi()
 			local text = append and ((existing and getSource(existing) or "") .. content) or content
 			local message, err = term:write(path, text)
 			if err then return err end
+			-- `> list` is data, not a script with a mistake in it. A redirect makes the
+			-- file first and fills it after, so the second write has to know.
+			local target = term:resolve(path)
+			local fresh = (not existing or untitled[target]) and not Fs.stripScriptSuffix(path)
+			if target then untitled[target] = fresh and text == "" or nil end
+			if fresh then return nil end
 			return nil, message and message:match("(syntax error:.*)")
 		end,
 		command = function(term, argv, stdin, stream)
