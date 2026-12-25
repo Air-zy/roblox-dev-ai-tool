@@ -3790,9 +3790,10 @@ end
 -- f1, said nothing about f2 or f3, and returned a success message — a partial
 -- answer shaped exactly like a complete one, on the one command that writes.
 --
--- Range state (`active`) is per file, which is why it is built here rather than
--- threaded in: a `/start/,/end/` range left open at the end of one file must not
--- select the beginning of the next.
+-- Range state (`active`) is per call, which is why it is built here rather than
+-- threaded in: under -i and -s a `/start/,/end/` range left open at the end of one
+-- file must not select the beginning of the next. Without them sed reads every
+-- file as one stream, and the handler passes it as one.
 --
 -- Returns nil plus a message on failure. The third value is `q`, which quits sed
 -- entirely rather than just the file it fired in.
@@ -3945,9 +3946,18 @@ HANDLERS.sed = function(self, argv, stdin)
 	end
 
 	local quiet = flags["-n"] == true
-	local parts: { { path: string?, body: string } } = {}
+	local streams: { { path: string?, lines: { string } } } = {}
 	for _, source in ipairs(sources) do
-		local result, applyErr, quit = applySed(commands, splitLines(source.text), quiet)
+		local lines = splitLines(source.text)
+		if #streams == 0 or flags["-i"] or flags["-s"] then
+			streams[#streams + 1] = { path = source.path, lines = lines }
+		else
+			table.move(lines, 1, #lines, #streams[1].lines + 1, streams[1].lines)
+		end
+	end
+	local parts: { { path: string?, body: string } } = {}
+	for _, source in ipairs(streams) do
+		local result, applyErr, quit = applySed(commands, source.lines, quiet)
 		if not result then
 			return fail("sed", applyErr)
 		end
@@ -3968,11 +3978,11 @@ HANDLERS.sed = function(self, argv, stdin)
 			break
 		end
 	end
-	-- -i already names every file it wrote, so a header would say it twice. Under
-	-- -i that naming is a diagnostic and goes to stderr with every other mutation
+	-- sed prints no header between files. Under -i each one is named, but that
+	-- naming is a diagnostic and goes to stderr with every other mutation
 	-- report: `sed -i` edits in place and writes NOTHING to stdout, so a
 	-- `$(sed -i ...)` is empty rather than a list of paths.
-	local rendered = joinFiles(parts, nil, flags["-i"])
+	local rendered = joinFiles(parts, nil, true)
 	if flags["-i"] then
 		return announce({ (rendered:gsub("\n$", "")) })
 	end
@@ -6233,6 +6243,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		{ pattern = "Handler", name = "DamageHandler", want = true },
 		{ pattern = "*.luau", name = "Main.luau", want = true },
 		{ pattern = "a.b", name = "axb", want = false },
+		{ pattern = "Part[12]", name = "Part2", want = true },
 		}) do
 		if nameMatcher(case.pattern)(case.name) ~= case.want then
 			return false, string.format("nameMatcher(%q)(%q) should be %s",
@@ -6253,6 +6264,12 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		{ pattern = "main", name = "Main", want = true },
 		{ pattern = "main", name = "Main", sensitive = true, want = false },
 		{ pattern = "Main", name = "Main", sensitive = true, want = true },
+		{ pattern = "[MN]ain", name = "Main", sensitive = true, want = true },
+		{ pattern = "[!A-L]*", name = "Main", sensitive = true, want = true },
+		{ pattern = "[mn]ain", name = "Main", sensitive = true, want = false },
+		{ pattern = "[mn]ain", name = "Main", want = true },
+		{ pattern = "Part[1]", name = "Part[1]", want = false },
+		{ pattern = "Part\\[1\\]", name = "Part[1]", want = true },
 		}) do
 		local matches = nameMatcher(case.pattern,
 			{ exact = true, caseSensitive = case.sensitive })
@@ -6412,11 +6429,6 @@ function Shell.selfTest(probe: any): (boolean, string?)
 	-- readable here, and an EMPTY middle field on the MIDDLE row, because a plain
 	-- split and a whitespace-collapsing one disagree about exactly that and cut
 	-- is the one that keeps it.
-	--
-	-- Three rows, not two, on purpose: with the empty field on the last row the
-	-- result ends in an empty line, and a trailing empty line is exactly what the
-	-- no-trailing-newline convention cannot represent (see BASH_FIDELITY.md §3.6). The
-	-- assertion would then be pinning that ambiguity rather than cut's behaviour.
 	local columns = Instance.new("ModuleScript")
 	columns.Name = "Columns"
 	columns.Source = "a:b:c\nd::f\ng:h:i\n"
@@ -6595,9 +6607,8 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		-- Every operand, not just the first. sed read operands[1] and dropped the
 		-- rest, so `sed -i` over a list of files rewrote one, said nothing about
 		-- the others, and returned a success message.
-		{ line = "sed -n '1p' Sample.luau Cased.luau",
-		  want = "==> /Sample <==\nalpha\n\n==> /Cased <==\nHumanoid",
-		  why = "sed reads every operand, with headers" },
+		{ line = "sed -n '1p;$p' Sample.luau Cased.luau", want = "alpha\nhumanoid",
+		  why = "sed reads every operand as one stream" },
 		-- sed's replacement syntax is sed's, not Lua's: \1 for a group and & for
 		-- the whole match. `%1` was the old dialect and is now just two characters.
 		{ line = "sed -E 's/(al)(pha)/\\2\\1/' Sample.luau",

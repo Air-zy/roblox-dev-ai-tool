@@ -93,7 +93,7 @@ table is pinned by a test — see **Verification**.
 
 ## 3. Lies — divergences that can produce a wrong answer silently
 
-Seven remain. The first two are the same root cause.
+Six remain. The first two are the same root cause.
 
 The list was longer. A 20-area conformance pass run **first-hand through the
 `bash` tool inside Studio** found ten more that a CLI
@@ -169,26 +169,22 @@ Digit runs compare as numbers, so `v1.9` sorts before `v1.10` and `Part9` before
 suffixes aside, and this does not, so `a1` against `a-1` can come out the other
 way round. Every other `sort` key matched GNU over 480 random commands.
 
-### 3.4 Quotes inside an unquoted `${x:-"a b"}` do not hold
-
-The default is one word in bash and two here, and `${1+"$@"}` splits arguments
-that contain spaces. Quoting the whole expansion, `"${x:-a b}"`, is right in both.
-
-### 3.5 `a|ab` takes the first branch that matches, not the longest
+### 3.4 `a|ab` takes the first branch that matches, not the longest
 
 The regex engine backtracks, so `[[ abcd =~ ab|abcd ]]` leaves `ab` in
 `BASH_REMATCH` where POSIX has `abcd`; `grep -o` and `sed s///` are the same.
 Whether a line matches is unaffected.
 
-### 3.6 `sed` prints a header for each of several files
+### 3.5 `grep --include=Main` matches part of a name
 
-`sed s/a/b/ x y` puts `==> x <==` between them as `head` does, where sed prints
-none, so `sed ... x y > z` writes the headers into `z`. `cat x y | sed` does not.
+Without a wildcard, `--include` and `--exclude` match any name containing the
+text, in either case, where GNU wants the whole name. With one they are globs.
 
-### 3.7 `find -name '[ab].x'` reads the brackets literally
+### 3.6 `$@` in two corners
 
-Only `*` and `?` are wildcards in `find -name`, `--include` and `--exclude`, so a
-class finds nothing instead of failing. The shell's own globs do have classes.
+With no arguments `"${@:+x}"` is no word in bash and an empty one here. Under a
+custom `IFS`, an unquoted `$@` inside another expansion, `${x:-$@}`, is split
+again here and not in bash. `"$@"` and `${1+"$@"}` are right in both.
 
 ### Closed
 
@@ -235,6 +231,11 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `grep -n` put a space after the number (`2:   x` for `2:  x`), so a line copied from it had the wrong indentation | GNU's `2:  x` |
 | `head`, `tail`, `sort`, `uniq`, `shuf`, `cut`, `sed` and `grep` dropped a last line that was empty, into files too | every line carries its own newline |
 | `cat -n f; echo x` glued `x` to the last line; `find -exec cat` put a blank line between files, `find -exec grep` a "no matches" | output is the command's bytes and nothing else |
+| `sed s/a/b/ x y` put `head`'s `==> x <==` between files and restarted line numbers and `$` in each | one stream, as GNU; `-i` and `-s` still go file by file |
+| `find -name '[ab]*'` and `'a\*'` read the bracket and the backslash as text and found nothing | the shell's own glob matcher |
+| `${x:-"a b"}` split at the space, `${1+"$@"}` split arguments, and `"${x:-'a'}"` lost its quotes | the word is read in place, with its own quoting |
+| `${@-x}` with no arguments gave nothing; `x=$@` joined with `IFS`, and `IFS=; f $@` passed one argument | no arguments counts as unset; joined by spaces; one word each |
+| A heredoc starting with `~/` had it expanded | text |
 | `set` was an unknown command, so a script carried on without its `-e` | supported; an option it lacks ends the line |
 | `x=$1` as the first command of a function read the caller's `$1` | reads the function's |
 | `${x?message}` threw away what the line had already printed, and ended the caller from inside a subshell | exits that shell with 1, output kept |
@@ -647,7 +648,7 @@ seen, because plain `rm x` had it too. Two more criticals from the same pass —
 a substitution's stderr aborting the line, and `$((++i))` silently not
 incrementing — are fixed and pinned against real bash.
 
-**Seven divergences remain open**, and the first two share one cause:
+**Six divergences remain open**, and the first two share one cause:
 
 - **§3.1** a handler returns one string plus a boolean, so a command with
   several operands must choose between reporting its data and reporting its
@@ -659,10 +660,9 @@ incrementing — are fixed and pinned against real bash.
   editor's reading, and the one a model asking "how long is this file" wants.
 - **§3.3** `sort -V` agrees with GNU on ordinary version numbers, not on every
   mix of letters and punctuation.
-- **§3.4** an unquoted `${x:-"a b"}` splits at the space.
-- **§3.5** `a|ab` matches `a`, not the longest branch.
-- **§3.6** `sed` over several files prints `head`'s headers.
-- **§3.7** `find -name` has no `[ab]`.
+- **§3.4** `a|ab` matches `a`, not the longest branch.
+- **§3.5** `grep --include` with no wildcard matches part of a name.
+- **§3.6** `"${@:+x}"` with no arguments, and `${x:-$@}` under a custom `IFS`.
 
 The security property worth stating separately, because it is not a fidelity
 question: **expansion output never re-enters the lexer.** An instance named
@@ -696,7 +696,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 166 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 171 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

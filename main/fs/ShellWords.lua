@@ -240,9 +240,16 @@ local function reach(tokens: { any }, text: string): { [number]: boolean }
 	return previous
 end
 
+function Words.matcher(pattern: string): (string) -> boolean
+	local tokens = glob(pattern)
+	return function(text)
+		if (#pattern + 1) * (#text + 1) > 1000000 then bad("glob match exceeds 1000000 steps") end
+		return reach(tokens, text)[#text] == true
+	end
+end
+
 function Words.matches(pattern: string, text: string): boolean
-	if (#pattern + 1) * (#text + 1) > 1000000 then bad("glob match exceeds 1000000 steps") end
-	return reach(glob(pattern), text)[#text] == true
+	return Words.matcher(pattern)(text)
 end
 
 -- How many characters of one end of `text` the pattern covers, or nil. A suffix
@@ -471,7 +478,10 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 	local result = {}
 	for _, variant in ipairs(variants) do
 		local function emptyField() return { parts = {}, patterns = {}, bytes = 0, magic = false, keep = false } end
-		local fields, field, quote, i = {}, emptyField(), nil, 1
+		-- `quoted` is inside the word of a "${x:-word}", where a double quote is
+		-- dropped and a single one is text.
+		local quoted = mode == "quoted"
+		local fields, field, quote, i = {}, emptyField(), quoted and '"' or nil, 1
 		local function flush(force: boolean?)
 			if field.keep or field.bytes > 0 or force then
 				field.text, field.pattern = table.concat(field.parts), table.concat(field.patterns)
@@ -500,12 +510,16 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 		end
 		-- BASH_REMATCH, the one array: [[ =~ ]] fills it and nothing else can.
 		local matches = context.matches or {}
+		-- As one string, $@ is joined by spaces and $* by the first IFS character.
+		local function joined(list: { string }, name: string): string
+			return table.concat(list, name == "*" and (context.vars.IFS or " "):sub(1, 1) or " ")
+		end
 		local function parameter(name: string): string?
 			if name == "?" then return tostring(context.status()) end
 			if name == "#" then return tostring(#context.args) end
 			if name == "0" then return "bash" end
 			if name:match("^%d+$") then return context.args[tonumber(name)] end
-			if name == "@" or name == "*" then return table.concat(context.args, (context.vars.IFS or " "):sub(1, 1)) end
+			if name == "@" or name == "*" then return joined(context.args, name) end
 			local index = name == "BASH_REMATCH" and 0 or tonumber(name:match("^BASH_REMATCH%[(.*)%]$"))
 			if index then return matches[index < 0 and #matches + index + 1 or index + 1] end
 			return context.vars[name]
@@ -524,17 +538,25 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 		local function number(source: string): number
 			return Words.arithmetic(nested(source, "assignment"), context.vars, 0, context.nounset)
 		end
-		while i <= #variant do
+		-- The word of ${x:-word} is read in place of the expansion, so its quotes and
+		-- its "$@" make words as they do outside one. `outer` is what to go back to.
+		local outer = nil
+		while outer or i <= #variant do
+			if i > #variant then
+				variant, i, quote, quoted, outer = outer.variant, outer.i, outer.quote, outer.quoted, outer.outer
+				continue
+			end
 			local c = variant:sub(i, i)
 			local protected = quote ~= nil or mode == "assignment" or mode == "heredoc"
 			if c == "\\" and quote ~= "'" then
 				local after = variant:sub(i + 1, i + 1)
-				if mode == "heredoc" and not (after == "\\" or after == "$" or after == "`" or after == "\n") then
+				if mode == "heredoc" and not quoted and not (after == "\\" or after == "$" or after == "`" or after == "\n") then
 					append(c, true); i += 1
-				elseif quote == nil or after:find('[\\$`"]') or after == "\n" then
+				elseif quote == nil or after:find('[\\$`"]') or after == "\n" or quoted and after == "}" then
 					if after ~= "\n" then append(after, true); field.keep = true end
 					i += 2
 				else append(c, protected); i += 1 end
+			elseif quoted and c == '"' then i += 1
 			elseif mode ~= "heredoc" and c == quote then quote = nil; i += 1
 			elseif mode ~= "heredoc" and not quote and variant:sub(i, i + 1) == "$'" then
 				local after, body = Syntax.ansiQuote(variant, i)
@@ -559,7 +581,9 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 				append(output:gsub("\n+$", ""), protected, true); i = after
 			elseif quote ~= "'" and c == "$" then
 				local name, after, value
-				local words = nil -- $@ and $* as a list, once a tail has been applied
+				local words = nil -- $@ and $* as a list
+				local instead = nil -- the word of ${x:-word} or ${x:+word}, when it is used
+				local within = quote == '"' or mode == "heredoc"
 				if variant:sub(i + 1, i + 1) == "{" then
 					after = Syntax.substitutionEnd(variant, i + 2, "}", 1)
 					local expression = variant:sub(i + 2, after - 2)
@@ -583,11 +607,13 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 						if tail == "" then value = required(name)
 						elseif op then
 							local absent = value == nil or (op:sub(1, 1) == ":" and value == "")
+								or (words ~= nil and #words == 0)
 							local action = op:sub(-1)
 							if (action == "+" and not absent) or (action ~= "+" and absent) then
-								value, words = nested(operand, "assignment"), nil
-								if action == "?" then fatal(name .. ": " .. (value ~= "" and value or "parameter null or not set")) end
-								if action == "=" then
+								if action == "-" or action == "+" then instead = operand
+								else
+									value, words = nested(operand, within and "quoted" or "assignment"), nil
+									if action == "?" then fatal(name .. ": " .. (value ~= "" and value or "parameter null or not set")) end
 									if not name:match("^[%a_][%w_]*$") then bad("cannot assign to " .. name) end
 									context.vars[name] = value
 								end
@@ -619,24 +645,28 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 								words = rewritten
 							else value = rewrite(value) end
 						end
-						if words then value = table.concat(words, (context.vars.IFS or " "):sub(1, 1)) end
+						if words then value = joined(words, name) end
 					end
 				else
 					name = variant:sub(i + 1):match("^([%a_][%w_]*)") or variant:sub(i + 1):match("^([%d?@*#])")
 					if name then value = required(name); after = i + #name + 1 end
-					words = name == "@" and context.args or nil
+					words = (name == "@" or name == "*") and context.args or nil
 				end
-				if after then
-					if name == "@" and words and quote == '"' and split then
+				if instead then
+					outer = { variant = variant, i = after, quote = quote, quoted = quoted, outer = outer }
+					variant, i, quoted, quote = instead, 1, within, within and '"' or nil
+				elseif after then
+					-- Unquoted, both are joined for IFS to split again, unless it is empty.
+					if words and split and (quote and name == "@" or not quote and context.vars.IFS == "") then
 						for index, arg in ipairs(words) do
-							if index > 1 then flush(true) end
-							append(arg, true); field.keep = true
+							if index > 1 then flush(quote ~= nil) end
+							append(arg, protected, true); field.keep = field.keep or quote ~= nil
 						end
-						if #words == 0 and variant == '"' .. variant:sub(i, after - 1) .. '"' then field.keep = false end
-					else append(value or "", protected, true) end
+						if #words == 0 and not quoted and variant == '"' .. variant:sub(i, after - 1) .. '"' then field.keep = false end
+					else append(words and split and joined(words, "*") or value or "", protected, true) end
 					i = after
 				else append(c, protected); i += 1 end
-			elseif c == "~" and (i == 1 or (mode == "assignment"
+			elseif c == "~" and not quote and mode ~= "heredoc" and (i == 1 or (mode == "assignment"
 				and variant:sub(i - 1, i - 1):find("[:=]") ~= nil))
 				and (variant:sub(i + 1, i + 1) == "/" or i == #variant
 					or (mode == "assignment" and variant:sub(i + 1, i + 1) == ":")) then
@@ -646,7 +676,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 				-- did and `export B=~/x`, `local C=~/x` and `D=x:~/z` did not -- three
 				-- spellings of one thing disagreeing.
 				append(context.vars.HOME or "~", true); i += 1
-			else append(c, protected); i += 1 end
+			else append(c, protected, outer ~= nil); i += 1 end
 		end
 		flush(not split)
 		for _, part in ipairs(fields) do

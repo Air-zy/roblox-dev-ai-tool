@@ -18,6 +18,8 @@
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local CollectionService = game:GetService("CollectionService")
 
+local Words = require(script.Parent:WaitForChild("ShellWords"))
+
 -- Studio-only. Fetched once rather than per call because the first thing that
 -- uses it is getSource, which grep calls for every script in scope. Everything
 -- built on it degrades to plain .Source if it is ever absent.
@@ -1045,6 +1047,14 @@ function Fs.nameMatcher(pattern: string, opts: NameOpts?): (string) -> boolean
 	local needle = if fold then pattern:lower() else pattern
 	local function prepare(name: string): string
 		return if fold then name:lower() else name
+	end
+	-- [ab] and \* are the shell's glob matcher's, which is slower than the pattern
+	-- below, so only a name that uses one goes through it.
+	if pattern:find("[%[\\]") then
+		local matches = Words.matcher(needle)
+		return function(name)
+			return matches(prepare(name))
+		end
 	end
 	if not pattern:find("[%*%?]") then
 		if o.exact then

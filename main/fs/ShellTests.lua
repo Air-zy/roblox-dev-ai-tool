@@ -496,6 +496,12 @@ function Regression.run(Terminal, Shell)
 		check("find . -name '*.txt' -exec cat {} \\; | wc -l", "3")
 		check("find . -name '*.txt' -exec grep b {} \\;", "b")
 		check("sort two.txt -o two.txt 2>/dev/null", "")
+		-- Several files are one stream to sed, but not under -i or -s.
+		check("sed s/b/d/ one.txt two.txt > out.txt; cat -E out.txt", "c$\n$\nd$\n")
+		check("sed -n '3p;$=' one.txt two.txt", "b\n3")
+		check("sed -s -n '$p' one.txt two.txt | cat -E", "$\nb$")
+		check("sed -i 1d one.txt two.txt 2>/dev/null; cat -E one.txt two.txt", "$\n")
+		check("find . -name '[!t]*.txt' -exec echo hit \\;", "hit\nhit")
 		term:shell("cd ..; rm -r lines")
 
 		-- A prefix assignment in front of a special builtin persists; in front of
