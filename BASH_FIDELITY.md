@@ -170,11 +170,13 @@ Digit runs compare as numbers, so `v1.9` sorts before `v1.10` and `Part9` before
 suffixes aside, and this does not, so `a1` against `a-1` can come out the other
 way round. Every other `sort` key matched GNU over 480 random commands.
 
-### 3.4 `a|ab` takes the first branch that matches, not the longest
+### 3.4 The longest match is looked for, but not for ever
 
-The regex engine backtracks, so `[[ abcd =~ ab|abcd ]]` leaves `ab` in
-`BASH_REMATCH` where POSIX has `abcd`; `grep -o` and `sed s///` are the same.
-Whether a line matches is unaffected.
+The regex engine backtracks and stops at the first way to match, so for the
+longest one, which POSIX wants, it has to go through the others too. It does for
+4,000 steps a match and then takes the longest so far. 660 random commands with
+choices and repeated groups in them matched the real tools. A Perl pattern
+(`grep -P`, or one with `+?` or a lookahead) keeps the first, as Perl does.
 
 ### 3.5 `$@` in two corners
 
@@ -221,6 +223,8 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `sort -k2,2n` ignored the letters and sorted as text, only the last `-k` counted, ties kept no order and `-s` did nothing | full key parsing, every key in turn, whole-line last resort, stable |
 | `sed '2,4c X'` printed X once per line, so `sed -i` wrote duplicates | once, where the range ends |
 | `grep '2 ^ (n'`, `grep 'cost $5'` and the same in `sed` found nothing: `^` and `$` were anchors wherever they stood | in BRE they are text away from the edge of a pattern, a group or a branch |
+| `grep -oE 'fun\|function'` printed `fun`, and `sed`, `awk` and `[[ =~ ]]` took the first choice that fits too | the longest; `(a?)+` also matches where there is no `a` |
+| `grep -o -e foo -e foobar` printed both for one `foobar` | several patterns are one search |
 | `grep -o '[0-9]*'` printed an empty line for every place without a digit | the matches that have text |
 | `cat /dev/null`, `grep -n x f /dev/null` and `cat /dev/stdin` said there is no `dev` | both are read, by every command that reads files |
 | `sed 'p;s/a/b/'` printed the changed line first; `/a/,2p` from past line 2 ran to the end of the file | `p`, `=`, `i` and `c` print as they run; a range whose end has passed is one line |
@@ -377,9 +381,6 @@ Where it differs from gawk:
 
 - `for (k in a)` visits keys in insertion order. POSIX leaves the order open and
   every awk picks its own.
-- Regex matches are leftmost by backtracking, not POSIX leftmost-longest:
-  `match("xy", /x|xy/)` gives `RLENGTH` 1 where gawk gives 2. It is the engine
-  grep and sed use.
 - `010` is ten, as POSIX has it. gawk reads it as octal.
 - A parse-time warning (`"\."` is read as `.`) is printed after the program's
   output rather than before it. That is the per-command stream concatenation of
@@ -711,7 +712,7 @@ incrementing — are fixed and pinned against real bash.
   editor's reading, and the one a model asking "how long is this file" wants.
 - **§3.3** `sort -V` agrees with GNU on ordinary version numbers, not on every
   mix of letters and punctuation.
-- **§3.4** `a|ab` matches `a`, not the longest branch.
+- **§3.4** the longest match is given up on after 4,000 steps.
 - **§3.5** `"${@:+x}"` with no arguments, and `${x:-$@}` under a custom `IFS`.
 
 The security property worth stating separately, because it is not a fidelity
@@ -746,7 +747,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 272 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 274 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

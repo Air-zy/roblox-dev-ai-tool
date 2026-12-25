@@ -326,26 +326,26 @@ export type GrepOpts = {
 -- that matter. The returned list is still a list, so callers need no branch.
 local function matchSpans(subject: string, programs: { any }, first: boolean?): { { number } }?
 	local spans: { { number } }? = nil
-	for _, program in ipairs(programs) do
-		local from = 1
-		while from <= #subject + 1 do
-			local start, finish = program:find(subject, from)
-			if not start then
-				break
+	local from = 1
+	while from <= #subject + 1 do
+		-- Several patterns are one search: the first match, and of two that start
+		-- together the longer.
+		local start, finish
+		for _, program in ipairs(programs) do
+			local a, b = program:find(subject, from, first)
+			if a and first then
+				return { { a, b } }
+			elseif a and (not start or a < start or a == start and b > finish) then
+				start, finish = a, b
 			end
-			spans = spans or {}
-			spans[#spans + 1] = { start, finish }
-			if first then
-				return spans
-			end
-			-- An empty match (`-E "x*"`) would otherwise never advance `from`.
-			from = math.max(finish :: number, start) + 1
 		end
-	end
-	if spans then
-		table.sort(spans, function(a, b)
-			return a[1] < b[1]
-		end)
+		if not start then
+			break
+		end
+		spans = spans or {}
+		spans[#spans + 1] = { start, finish }
+		-- An empty match (`-E "x*"`) would otherwise never advance `from`.
+		from = math.max(finish :: number, start) + 1
 	end
 	return spans
 end

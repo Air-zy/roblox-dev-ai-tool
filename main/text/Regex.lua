@@ -35,6 +35,8 @@ local Regex = {}
 -- backtracker.
 local MAX_STEPS = 200000
 local STEPS_PER_CHARACTER = 16
+-- What looking for a longer match may cost, once there is one. See longest().
+local LONGER_STEPS = 4000
 
 -- Character classes
 -- Sets are plain lookup tables keyed by the character. Built once at compile
@@ -156,6 +158,9 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 	local pos = 1
 	local groupCount = 0
 	local failure: string? = nil
+	-- `fun|function`, `a*(ab)?`: a longer match may be behind the first one found.
+	-- With `+?` or a lookahead it is a Perl pattern, whose first one counts.
+	local varies, perl, backrefs = false, false, false
 
 	local function fail(message: string): nil
 		failure = failure or message
@@ -317,6 +322,7 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 			end
 			takeMeta(")")
 			if look then
+				perl = true
 				return { kind = "look", body = body, negated = look == "notahead" }
 			end
 			return { kind = "group", body = body, index = index }
@@ -365,6 +371,7 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 				return { kind = "anchor", at = "notword" }
 			end
 			if escaped:match("^[1-9]$") then
+				backrefs = true
 				return { kind = "backref", ref = tonumber(escaped) }
 			end
 			return { kind = "char", char = CONTROL_ESCAPES[escaped] or escaped }
@@ -455,9 +462,10 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 				-- The lazy marker is a bare `?` even in BRE, it is a PCRE
 				-- extension, not a BRE metacharacter, so it is never backslashed.
 				if peek() == "?" then
-					lazy = true
+					lazy, perl = true, true
 					pos += 1
 				end
+				varies = varies or atom.kind == "group"
 				if atom.kind == "anchor" then
 					return fail("an anchor cannot be repeated")
 				end
@@ -485,6 +493,7 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 		if #branches == 1 then
 			return branches[1]
 		end
+		varies = true
 		return { kind = "alt", branches = branches }
 	end
 
@@ -496,6 +505,7 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 		return nil, string.format("unexpected %q in pattern at position %d", peek(), pos)
 	end
 	root.groups = groupCount
+	root.longest, root.backrefs = varies and not perl, backrefs
 	return root, nil
 end
 
@@ -578,6 +588,19 @@ local function matchRepeat(state: any, node: Node, pos: number, count: number, c
 		error("REGEX_BUDGET", 0)
 	end
 
+	-- The same turn from the same place ends where it ended before, however it got
+	-- there. Only longest() can use that: it goes through all of them.
+	if state.seen and count >= node.min and node.max == math.huge then
+		local seen = state.seen[cont]
+		if not seen then
+			seen = {}
+			state.seen[cont] = seen
+		elseif seen[pos] then
+			return nil
+		end
+		seen[pos] = true
+	end
+
 	local function more(): number?
 		if count >= node.max then
 			return nil
@@ -595,8 +618,11 @@ local function matchRepeat(state: any, node: Node, pos: number, count: number, c
 			-- degenerate pattern, the matched span always agrees, and grep/find
 			-- read spans. Refusing the empty iteration is what keeps the guard
 			-- simple, and a simple guard is what keeps Studio responsive.
+			--
+			-- Below the minimum an empty turn does count, and so would every other:
+			-- `(a?)+` matches where there is no `a`.
 			if next == pos then
-				return nil
+				return if count < node.min then cont(pos) else nil
 			end
 			return matchRepeat(state, node, next, count + 1, cont)
 		end)
@@ -802,7 +828,7 @@ local function prefilterOf(node: Node): string?
 end
 
 export type Program = {
-	find: (Program, string, number?) -> (number?, number?, { string }),
+	find: (Program, string, number?, boolean?) -> (number?, number?, { string }),
 	source: string,
 	groups: number,
 }
@@ -810,7 +836,24 @@ export type Program = {
 local Program = {}
 Program.__index = Program
 
-function Program:find(subject: string, init: number?): (number?, number?, { string })
+-- POSIX wants the longest match from where it starts. The matcher stops at the
+-- first, so this goes on from there: every other way to match, the end of the
+-- subject being as far as any can get. Running out of steps keeps the best so far.
+local function longest(program: any, subject: string, start: number, finish: number,
+	caps: { string }): (number, { string })
+	local state = { subject = subject, caps = {}, steps = 0, ignoreCase = program.ignoreCase,
+		limit = LONGER_STEPS, seen = if program.backrefs then nil else {} }
+	pcall(matchNode, state, program.root, start, function(at: number): number?
+		if at > finish then
+			finish, caps = at, table.clone(state.caps)
+		end
+		return at > #subject and at or nil
+	end)
+	return finish, caps
+end
+
+-- With `any` only whether it matches is asked, not how far.
+function Program:find(subject: string, init: number?, any: boolean?): (number?, number?, { string })
 	local from = init or 1
 	if self.literal then
 		local start, finish = string.find(subject, self.literal, from, true)
@@ -840,7 +883,11 @@ function Program:find(subject: string, init: number?): (number?, number?, { stri
 			return at
 		end)
 		if finish then
-			return start, finish - 1, state.caps
+			local caps = state.caps
+			if self.longest and not any and finish <= #subject then
+				finish, caps = longest(self, subject, start, finish, caps)
+			end
+			return start, finish - 1, caps
 		end
 	end
 	return nil, nil, {}
@@ -849,7 +896,8 @@ end
 -- `ere` picks the dialect; the default is BRE, which is what plain grep and sed
 -- use. `ignoreCase` is folded into the compiled sets rather than applied to the
 -- subject, so captures come back with their original case.
-function Regex.compile(source: string, opts: { ere: boolean?, ignoreCase: boolean? }?): (Program?, string?)
+-- `perl` is grep -P, where `a|ab` is `a`.
+function Regex.compile(source: string, opts: { ere: boolean?, ignoreCase: boolean?, perl: boolean? }?): (Program?, string?)
 	local o = opts or {}
 	local ere = o.ere == true
 	local root, err = parse(source, ere, o.ignoreCase == true)
@@ -862,6 +910,8 @@ function Regex.compile(source: string, opts: { ere: boolean?, ignoreCase: boolea
 		ere = ere,
 		ignoreCase = o.ignoreCase == true,
 		groups = root.groups,
+		longest = root.longest and not o.perl,
+		backrefs = root.backrefs,
 		-- ^ at the very front means only one start position is worth trying.
 		anchored = root.kind == "seq" and root.items[1] ~= nil
 			and root.items[1].kind == "anchor" and root.items[1].at == "start",
@@ -915,6 +965,13 @@ function Regex.selfTest(): (boolean, string?)
 		-- The two the reviewer called out as non-negotiable and missing.
 		{ pattern = "a|b", subject = "xbz", ere = true, want = "b" },
 		{ pattern = "(cat|dog)s", subject = "hotdogs", ere = true, want = "dogs", caps = { "dog" } },
+		-- The longest, not the first; a Perl pattern keeps the first.
+		{ pattern = "fun|function", subject = "a function", ere = true, want = "function" },
+		{ pattern = "(a|ab)(c|bcd)", subject = "abcd", ere = true, want = "abcd", caps = { "a", "bcd" } },
+		{ pattern = "a*(ab)?", subject = "aab", ere = true, want = "aab", caps = { "ab" } },
+		{ pattern = "x*\\|b", subject = "b", want = "b" },
+		{ pattern = "(a|ab)+?", subject = "ab", ere = true, want = "a" },
+		{ pattern = "(a?)+c", subject = "bc", ere = true, want = "c" },
 		{ pattern = "o{2,3}", subject = "foooo", ere = true, want = "ooo" },
 		{ pattern = "o{2}", subject = "foooo", ere = true, want = "oo" },
 		-- Greedy by default, lazy on request.

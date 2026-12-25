@@ -518,7 +518,7 @@ local function sedSelects(command: SedCommand, index: number, text: () -> string
 			error("an empty pattern means the last one used, and there is none yet", 0)
 		end
 		state.last = program
-		return program:find(text()) ~= nil
+		return program:find(text(), 1, true) ~= nil
 	end
 
 	if from == nil then

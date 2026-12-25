@@ -1787,7 +1787,7 @@ EVAL.num = function(_, node)
 end
 EVAL.str = EVAL.num
 EVAL.regex = function(rt, node)
-	return if node.prog:find(recordText(rt)) then 1 else 0
+	return if node.prog:find(recordText(rt), 1, true) then 1 else 0
 end
 EVAL.global = function(rt, node)
 	local v = rt.G[node.name]

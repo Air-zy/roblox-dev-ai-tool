@@ -3236,7 +3236,7 @@ HANDLERS.grep = function(self, argv, stdin)
 				source = "\\b" .. open .. source .. close .. "\\b"
 			end
 			local program, compileErr = Regex.compile(source,
-				{ ere = ere, ignoreCase = caseInsensitive })
+				{ ere = ere, ignoreCase = caseInsensitive, perl = flags["-P"] ~= nil })
 			if not program then
 				return nil, compileErr
 			end
