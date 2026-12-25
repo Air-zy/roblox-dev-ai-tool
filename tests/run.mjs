@@ -165,6 +165,7 @@ const result = spawnSync(binary, [file], { encoding: 'utf8', timeout: 120000 });
 process.stdout.write(result.stdout || '');
 process.stderr.write(result.stderr || '');
 if (result.error) console.error(result.error.message);
-// The generated bundle is left in the named temporary directory for diagnosis.
-if (result.status !== 0) console.error(`Test bundle: ${file}`);
+// A failing run leaves its generated bundle for diagnosis.
+if (result.status === 0) fs.rmSync(temp, { recursive: true, force: true });
+else console.error(`Test bundle: ${file}`);
 process.exitCode = result.status ?? 1;
