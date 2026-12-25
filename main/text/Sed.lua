@@ -201,6 +201,51 @@ local function splitDelimited(rest: string, delim: string): { string }
 	return parts
 end
 
+-- Cut a script into single commands. A `;` or a newline ends one, except inside an
+-- /address/, inside s/// and y///, and in the text of a, i and c, which runs to the
+-- end of its line. Cutting at every `;` took the one off `i\    return x;`.
+local function splitSedScript(script: string, extended: boolean): { string }
+	local pieces: { string } = {}
+	local at = script:match("^[%s;]*()") :: any
+	while at <= #script do
+		local _, _, body = parseAddress(script:sub(at), extended)
+		body = body:gsub("^[ \t]+", "")
+		local i = #script - #body + 1
+		local name = body:sub(1, 1)
+		local isText = name == "a" or name == "i" or name == "c"
+		if isText then
+			-- A backslash takes the next character with it, a newline included.
+			while i <= #script and script:sub(i, i) ~= "\n" do
+				i += if script:sub(i, i) == "\\" then 2 else 1
+			end
+		else
+			if name == "s" or name == "y" then
+				local delim, seen = body:sub(2, 2), 0
+				i += 2
+				while i <= #script and seen < 2 do
+					local c = script:sub(i, i)
+					if c == delim then
+						seen += 1
+					end
+					i += if c == "\\" then 2 else 1
+				end
+			end
+			i = script:find("[;\n#]", i) or #script + 1
+		end
+		local piece = script:sub(at, i - 1)
+		if not isText then
+			piece = piece:gsub("%s+$", "")
+		end
+		if piece ~= "" then
+			pieces[#pieces + 1] = piece
+		end
+		if script:sub(i, i) == "#" then
+			i = script:find("\n", i, true) or #script + 1
+		end
+		at = script:match("^[%s;]*()", i) or #script + 1
+	end
+	return pieces
+end
 
 -- Parse one expression into a command. `extended` is -E/-r, so sed is BRE by
 -- default and ERE on request, the same two dialects grep has, chosen the same
@@ -280,8 +325,19 @@ local function parseSedCommand(expr: string, extended: boolean): (SedCommand?, s
 	end
 
 	if name == "a" or name == "i" or name == "c" then
-		-- `a text`, and also GNU's `a\text`. The rest of the expression is data.
-		local text = body:sub(2):gsub("^\\", ""):gsub("^%s+", "")
+		-- `a text` loses its leading blanks. GNU's `a\text` keeps them, which is how
+		-- an indented line goes in, and `a\` on its own takes the next line.
+		local text = body:sub(2):gsub("^[ \t]+", "")
+		if text == "" then
+			return nil, string.format("expected text after %s, e.g. 2%s\\    indented line", name, name)
+		end
+		if text == "\\" then
+			-- `$a\` is the idiom for "end the file with a newline": no text at all.
+			return { from = from, to = to, name = name, args = nil }, nil
+		end
+		text = text:gsub("^\\\n?", ""):gsub("\\(.?)", function(c)
+			return c ~= "b" and ESCAPES[c] or c
+		end)
 		return { from = from, to = to, name = name, args = text }, nil
 	end
 
@@ -344,6 +400,7 @@ end
 
 return {
 	parseSedCommand = parseSedCommand,
+	splitSedScript = splitSedScript,
 	sedSelects = sedSelects,
 	substitute = substitute,
 	ESCAPES = ESCAPES,

@@ -3879,18 +3879,15 @@ HANDLERS.sed = function(self, argv, stdin)
 
 	local extended = flags["-E"] or flags["-r"] or false
 	local commands: { SedCommand } = {}
-	for _, expr in ipairs(expressions) do
-		-- One -e can still carry several commands separated by newlines or `;`,
-		-- which is how `sed '1d;$d'` is written.
-		for piece in (expr .. "\n"):gmatch("([^\n;]*)[\n;]") do
-			if piece:match("%S") then
-				local command, parseErr = parseSedCommand(piece, extended)
-				if not command then
-					return fail("sed", parseErr)
-				end
-				commands[#commands + 1] = command
-			end
+	-- One -e can still carry several commands separated by newlines or `;`, which
+	-- is how `sed '1d;$d'` is written. Several -e are one script, a line each, so
+	-- -e 'i\' -e '  text' is one command.
+	for _, piece in ipairs(Sed.splitSedScript(table.concat(expressions, "\n"), extended)) do
+		local command, parseErr = parseSedCommand(piece, extended)
+		if not command then
+			return fail("sed", parseErr)
 		end
+		commands[#commands + 1] = command
 	end
 	if #commands == 0 then
 		return fail("sed", "requires an expression, e.g. s/old/new/ or -n '10,40p'")

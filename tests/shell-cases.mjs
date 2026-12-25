@@ -90,6 +90,12 @@ export default [
   'printf "1\\n2\\n3\\n4\\n5\\n" | sed "2d;2,4c X"; printf "1\\n2\\n3\\n4\\n5\\n" | sed "3d;2,3c X"',
   'printf "1\\n2\\na\\n4\\n" | sed -n "/a/,2p"; printf "1\\n2\\n3\\n4\\n" | sed -n "2d;2,3p"',
   'printf "a\\nb\\n" | sed "p;s/a/b/"; printf "a\\nb\\n" | sed -e "1a A" -e "1p;1=" -e "1i I"; printf "a\\n" | sed -e "a A" -e "c X"',
+  't() { printf "a\\nb\\n" | sed "$@"; echo "-- $?"; }; t \'1i\\    return x;\'; t \'1i     return x;\'; t \'1a x = 1; y = 2;\'; t \'1c\\   x;\'; t \'1a \\  text\'',
+  't() { printf "a\\nb\\n" | sed "$@"; echo --; }; t -e \'1i\\\' -e \'   text;\' -e \'$d\'; t -e \'1i foo;\' -e \'$d\'; t \'1d;$a tail; more\'; t \'1a # text }\'; t \'1a trailing  \'',
+  't() { printf "a\\nb\\n" | sed "$@"; echo --; }; t \'1a x\\ty\'; t \'1a\\tx\'; t \'1a\\  \\tx\'; t \'1a x\\\\ny\'; t \'1a x\\ny\'; t \'1a "q\\"r" \\. \\b\\q\'; t \'1a x\\\'; t \'$a\\\'; t \'1c\\\'',
+  't() { printf "a\\nb\\n" | sed "$@"; echo --; }; t \'1i\\\n    one;\\\n  two\n$d\'; t \'1a one\\\ntwo\n$d\'; t \'1a\\\n\'; t \'1i\\\n\ttab\\tx;\'; t \'s/a/x/\n1a y;\n2d\'',
+  't() { printf "a\\nb;\\n" | sed "$@"; echo --; }; t \'s/b;/c/;s/a/z;/\'; t \'/b;/d;s/a/x/\'; t \'1s;a;Z;\'; t \'s,a,;,;s|b|,|\'; t \'y/a;/;a/\'; t \'s/[;]/x/;s/a/\\//;1p\'; t \'1s/a/;/gp;2d\'',
+  't() { printf "a\\nb\\n" | sed "$@"; echo --; }; t \';;1d;;\'; t \'1d # gone; d\'; t \'# all; d\n1d\'; t \'s/a/b/ ; s/b/c/\'; t \'s/a/x/ # note\'; t \'s/a/x\\\ny/\'',
   // ${x#p} ${x%p} ${x/p/r} ${x:o:l} ${x^p}
   'f=/a/b.c/d.tar.gz; echo "${f##*/} ${f%/*} ${f%.*} ${f%%.*} ${f##*.} ${f#*/}"',
   'x=abcabc; echo "${x#a*c}|${x##a*c}|${x%b*}|${x%%b*}|${x#z}|${x%}|${x#}"',

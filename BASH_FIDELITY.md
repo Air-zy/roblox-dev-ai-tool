@@ -91,7 +91,7 @@ table is pinned by a test — see **Verification**.
 
 ## 3. Lies — divergences that can produce a wrong answer silently
 
-Three remain. The first two are the same root cause.
+Four remain. The first two are the same root cause.
 
 The list was longer. A 20-area conformance pass run **first-hand through the
 `bash` tool inside Studio** found ten more that a CLI
@@ -164,6 +164,11 @@ Digit runs compare as numbers, so `v1.9` sorts before `v1.10` and `Part9` before
 suffixes aside, and this does not, so `a1` against `a-1` can come out the other
 way round. Every other `sort` key matched GNU over 480 random commands.
 
+### 3.4 `$'...'` is not quoting here
+
+`echo $'a\tb'` prints `$a\tb`: the `$` stays and the escapes are left alone, with
+no error. `printf` and `echo -e` do turn escapes into characters.
+
 ### Closed
 
 Kept as a ledger, not as prose — what was wrong is worth not re-deriving, but
@@ -203,6 +208,8 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `sort -k2,2n` ignored the letters and sorted as text, only the last `-k` counted, ties kept no order and `-s` did nothing | full key parsing, every key in turn, whole-line last resort, stable |
 | `sed '2,4c X'` printed X once per line, so `sed -i` wrote duplicates | once, where the range ends |
 | `sed 'p;s/a/b/'` printed the changed line first; `/a/,2p` from past line 2 ran to the end of the file | `p`, `=`, `i` and `c` print as they run; a range whose end has passed is one line |
+| `sed '3i\    return x;'` lost the indentation and the `;`, so `sed -i` inserted damaged code | text after `a\`, `i\`, `c\` keeps its leading blanks, runs to the end of the line and continues past a trailing backslash |
+| `s/a;b/c/` and `/a;/d` were refused, and `1d # note; d` ran the comment | a script is cut where its commands end, not at every `;`; several `-e` are one script |
 | `set` was an unknown command, so a script carried on without its `-e` | supported; an option it lacks ends the line |
 | `x=$1` as the first command of a function read the caller's `$1` | reads the function's |
 | `${x?message}` threw away what the line had already printed, and ended the caller from inside a subshell | exits that shell with 1, output kept |
@@ -613,7 +620,7 @@ seen, because plain `rm x` had it too. Two more criticals from the same pass —
 a substitution's stderr aborting the line, and `$((++i))` silently not
 incrementing — are fixed and pinned against real bash.
 
-**Three divergences remain open**, and the first two share one cause:
+**Four divergences remain open**, and the first two share one cause:
 
 - **§3.1** a handler returns one string plus a boolean, so a command with
   several operands must choose between reporting its data and reporting its
@@ -625,6 +632,7 @@ incrementing — are fixed and pinned against real bash.
   editor's reading, and the one a model asking "how long is this file" wants.
 - **§3.3** `sort -V` agrees with GNU on ordinary version numbers, not on every
   mix of letters and punctuation.
+- **§3.4** `$'...'` prints as written.
 
 The security property worth stating separately, because it is not a fidelity
 question: **expansion output never re-enters the lexer.** An instance named
@@ -658,7 +666,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, and `sort` and `sed` on stdin | 132 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, and `sort` and `sed` on stdin | 138 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |
