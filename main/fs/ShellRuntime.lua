@@ -8,7 +8,7 @@ local Runtime = {}
 
 Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit", "set", "shift", "eval",
 	"declare", "typeset", "readonly", "shopt", "type", "let", "mapfile", "readarray", "xargs", "tee", "bash", "sh",
-	"source", ".", "trap", "env", "timeout" }
+	"source", ".", "trap", "env", "timeout", "getopts", "sleep" }
 -- Output is an ordered list of { fd, text } chunks rather than one stdout string
 -- and one stderr string. Two strings cannot record that `echo a; cat missing;
 -- echo b` wrote a, then the error, then b: replaying them stream by stream put
@@ -39,10 +39,11 @@ local SHOPTS = { dotglob = true, extglob = true, globstar = true, nullglob = tru
 local SIGNALS = {}
 for word in ("HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM CHLD CONT STOP TSTP TTIN TTOU WINCH 1 2 3 6 9 13 14 15"):gmatch("%S+") do SIGNALS[word] = true end
 local KEYWORDS = {}
-for word in ("if then elif else fi for while until do done case esac in function { } ! [[ ]]"):gmatch("%S+") do KEYWORDS[word] = true end
+Runtime.KEYWORDS = KEYWORDS
+for word in ("if then elif else fi for while until do done case esac in function time { } ! [[ ]]"):gmatch("%S+") do KEYWORDS[word] = true end
 -- What bash runs from a file, for `type -t`. Everything else here is built in there too.
 local FILES = {}
-for word in ("awk basename bash cat chmod cmp column comm cp curl cut diff dirname du egrep env fgrep file find git grep head ln ls md5sum mkdir mktemp mv nl paste rev rm rmdir sed seq sh sha1sum sha256sum shuf sort stat tac tail tee timeout touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
+for word in ("awk basename bash cat chmod cmp column comm cp curl cut diff dirname du egrep env fgrep file find git grep head ln ls md5sum mkdir mktemp mv nl paste readlink realpath rev rm rmdir sed seq sh sha1sum sha256sum shuf sort stat tac tail tee timeout touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
 -- [[ ]]'s operators, by how their right side is read.
 local MATCHING = { ["="] = true, ["=="] = true, ["!="] = true }
 local ARITHMETIC = { ["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true }
@@ -89,7 +90,7 @@ end
 -- cwd, so the seed here cannot go stale.
 local VERSION = { "3", "0", "1", "release", "x86_64-pc-linux-gnu" } -- after element 0, the 5
 local function initialState(terminal: any): any
-	return { vars = { HOME = "/", PWD = terminal:pwd(), BASH_VERSION = "5.3.0(1)-release", BASH_VERSINFO = "5" },
+	return { vars = { HOME = "/", PWD = terminal:pwd(), BASH_VERSION = "5.3.0(1)-release", BASH_VERSINFO = "5", OPTIND = "1" },
 		exported = { HOME = true, PWD = true },
 		-- kinds: "map" and "integer", from declare -A and -i. fixed: readonly. fresh: what
 		-- this line has declared.
@@ -619,6 +620,49 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			if argv[3] then state.args = args end
 			if answer.flow == "return" then answer.flow = nil end
 			return answer
+		end
+		if cmd == "getopts" then
+			local letters, name = argv[2], argv[3]
+			if not name then return result("", 2, "getopts: usage: getopts optstring name [arg ...]\n") end
+			for _, target in ipairs({ name, "OPTIND", "OPTARG" }) do
+				if not validName(target) or state.fixed[target] then return errorResult("getopts: cannot assign to " .. target) end
+			end
+			local words = argv[4] and table.move(argv, 4, #argv, 1, {}) or state.args
+			local index = tonumber(state.vars.OPTIND) or 1
+			local word = words[index]
+			-- Where it is inside `-abc`, which OPTIND alone cannot say.
+			local spot = state.getopts
+			local at = spot and spot.index == index and spot.word == word and spot.at or 2
+			state.vars.OPTARG = nil
+			if not word or at == 2 and (not word:find("^%-.") or word == "--") then
+				state.vars.OPTIND = tostring(word == "--" and index + 1 or index)
+				state.vars[name], state.getopts = "?", nil
+				return result("", 1)
+			end
+			local letter, silent, err = word:sub(at, at), letters:sub(1, 1) == ":", ""
+			local known = letter ~= ":" and letters:find(letter, 1, true)
+			local found, last = letter, at >= #word
+			if not known then
+				found = "?"
+				if silent then state.vars.OPTARG = letter else err = "bash: illegal option -- " .. letter .. "\n" end
+			elseif letters:sub(known + 1, known + 1) == ":" then
+				if not last then state.vars.OPTARG = word:sub(at + 1); last = true
+				elseif words[index + 1] then index += 1; state.vars.OPTARG = words[index]
+				elseif silent then found = ":"; state.vars.OPTARG = letter
+				else found = "?"; err = "bash: option requires an argument -- " .. letter .. "\n" end
+			end
+			if last then index += 1 end
+			state.getopts = not last and { index = index, word = word, at = at + 1 } or nil
+			state.vars.OPTIND, state.vars[name] = tostring(index), found
+			return result("", 0, err)
+		end
+		-- Nothing runs in the background here, so there is nothing to wait for.
+		if cmd == "sleep" then
+			if not argv[2] then return errorResult("sleep: missing operand") end
+			for at = 2, #argv do
+				if not argv[at]:find("^%d*%.?%d+[smhd]?$") then return errorResult("sleep: invalid time interval '" .. argv[at] .. "'") end
+			end
+			return result()
 		end
 		if cmd == "trap" then
 			local at = argv[2] == "--" and 3 or 2
@@ -1197,6 +1241,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			local tested = statement.negate or (following ~= nil and following.joiner ~= ";")
 			if tested then guard += 1 end
 			local inputStream, failing, codes = stream, 0, {}
+			local started = os.clock()
 			for index, stage in ipairs(statement.stages) do
 				if #statement.stages > 1 then
 					local child, piped = fork(terminal), index < #statement.stages
@@ -1229,6 +1274,14 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			state.status = last.code
 			absorb(parts, last, budget)
 			lastProse = last.prose
+			if statement.timed then
+				if lastProse then emit(parts, 1, lastProse .. "\n", budget); lastProse = nil end
+				local took = os.clock() - started
+				local shown = statement.timed == "-p" and string.format("%.2f", took)
+					or string.format("%dm%.3fs", took // 60, took % 60)
+				emit(parts, 2, (statement.timed == "-p" and "real %s\nuser %s\nsys 0.00\n" or "\nreal\t%s\nuser\t%s\nsys\t0m0.000s\n")
+					:format(shown, shown), budget)
+			end
 			-- A group, if, loop or case is not itself checked, only the commands in
 			-- it, so `{ false && true; }` carries on while `(false && true)` ends.
 			if state.options.errexit and last.code ~= 0 and guard == 0 and not tested and not last.flow

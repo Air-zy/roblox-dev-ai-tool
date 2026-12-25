@@ -768,6 +768,16 @@ local SPECS: { [string]: FlagSpec } = {
 		long = { ["--output-delimiter"] = "value", ["--check-order"] = "bool", ["--nocheck-order"] = "bool" },
 	},
 	md5sum = { why = { ["-c"] = NO_SUM_CHECK, ["--check"] = NO_SUM_CHECK } },
+	realpath = {
+		bool = "emsq",
+		long = { ["--canonicalize-existing"] = "bool:-e", ["--canonicalize-missing"] = "bool:-m", ["--strip"] = "bool:-s",
+			["--no-symlinks"] = "bool:-s", ["--quiet"] = "bool:-q", ["--relative-to"] = "value" },
+	},
+	readlink = {
+		bool = "femnqsv",
+		long = { ["--canonicalize"] = "bool:-f", ["--canonicalize-existing"] = "bool:-e",
+			["--canonicalize-missing"] = "bool:-m", ["--no-newline"] = "bool:-n", ["--quiet"] = "bool:-q" },
+	},
 	mktemp = {
 		bool = "dqtu", value = "p",
 		long = { ["--directory"] = "bool:-d", ["--quiet"] = "bool:-q", ["--dry-run"] = "bool:-u",
@@ -2855,6 +2865,8 @@ HANDLERS.command = function(self, argv)
 	local what: string? = nil
 	if self.shellState and self.shellState.functions[name] then
 		what = "a shell function"
+	elseif Runtime.KEYWORDS[name] then
+		what = "a shell keyword"
 	elseif HANDLERS[name] then
 		what = "a shell builtin"
 	end
@@ -5127,6 +5139,52 @@ HANDLERS.dirname = function(_, argv)
 	end
 	return table.concat(out, "\n")
 end
+
+-- A path from the root, with . and .. worked out on the text, so what is not there
+-- yet has one too.
+local function fullPath(self: any, path: string): string
+	local parts: { string } = {}
+	local whole = path:sub(1, 1) == "/" and path or self:pwd() .. "/" .. path
+	for part in whole:gmatch("[^/]+") do
+		if part == ".." then table.remove(parts) elseif part ~= "." then parts[#parts + 1] = part end
+	end
+	return "/" .. table.concat(parts, "/")
+end
+
+HANDLERS.realpath = function(self, argv)
+	local flags, values, operands = parse(argv)
+	local cmd = argv[1]
+	if #operands == 0 then return fail(cmd, "missing operand") end
+	-- Nothing here is a link, and that is all readlink says without a flag.
+	if cmd == "readlink" and not (flags["-f"] or flags["-e"] or flags["-m"]) then
+		exitStatus = 1
+		return ""
+	end
+	local base = valueOf(values, "--relative-to")
+	local out: { string } = {}
+	for _, path in ipairs(operands) do
+		local full = fullPath(self, path)
+		-- All but the last part has to exist, and with -e that too.
+		local wanted = flags["-e"] and full or full:match("^(.+)/[^/]*$")
+		if wanted and not flags["-m"] and not self:resolve(wanted) then
+			if flags["-q"] or cmd == "readlink" then exitStatus = 1
+			else complain(cmd, path .. ": No such file or directory") end
+			continue
+		end
+		if base then
+			local from = fullPath(self, base):gsub("^/$", ""):split("/")
+			local to = full:gsub("^/$", ""):split("/")
+			local same = 0
+			while from[same + 1] and from[same + 1] == to[same + 1] do same += 1 end
+			local steps = table.create(#from - same, "..")
+			full = table.concat(table.move(to, same + 1, #to, #steps + 1, steps), "/")
+			if full == "" then full = "." end
+		end
+		out[#out + 1] = full
+	end
+	return table.concat(out, "\n")
+end
+HANDLERS.readlink = HANDLERS.realpath
 
 -- file answers ONE question, what kind of thing is this, in one line, the way
 -- file(1) does. It shared stat's handler until that turned every `file x` into

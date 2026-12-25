@@ -35,16 +35,16 @@ design spliced `$(...)` into the raw text *before* tokenizing, which is why it
 had to refuse any substitution output containing `; | & ' " \` — that whole
 class of refusal is gone with the design that caused it.
 
-**87 commands**, from `help`:
+**91 commands**, from `help`:
 
 ```
-: [ . awk basename bash break cat cd chmod cmp column comm command continue
+. : [ awk basename bash break cat cd chmod cmp column comm command continue
 cp curl cut declare diff dirname du echo egrep env eval exit export false
-fgrep file find git grep head help let ln local ls mapfile md5sum mkdir
-mktemp mv nl paste printf pwd read readarray readonly return rev rm rmdir
-sed seq set sh sha1sum sha256sum shift shopt shuf sort source stat tac tail
-tee test timeout touch tr trap tree true type typeset uniq unset wc wget
-which whoami xargs
+fgrep file find getopts git grep head help let ln local ls mapfile md5sum
+mkdir mktemp mv nl paste printf pwd read readarray readlink readonly
+realpath return rev rm rmdir sed seq set sh sha1sum sha256sum shift shopt
+shuf sleep sort source stat tac tail tee test timeout touch tr trap tree
+true type typeset uniq unset wc wget which whoami xargs
 ```
 
 Not a filesystem underneath — a DataModel. A "file" is a `LuaSourceContainer`
@@ -99,6 +99,10 @@ table is pinned by a test — see **Verification**.
 | `trap` | `EXIT`, in a line, a script and a subshell, with the status in `$?`. It also runs when the line is stopped for taking too long. |
 | `source` / `.` | A script in this shell, with arguments of its own, and `return`. |
 | `env` / `timeout` | `env -i -u NAME=value command`; `timeout` takes the time and runs the command, whose limits are the ones everything here has. |
+| `getopts` | Letters, arguments, `:` first for silence, `--`, and `OPTIND` set back to 1. |
+| `realpath` / `readlink` | `-e -m -s -q --relative-to`, and `readlink -f -e -m`. Nothing is a link, so `readlink` alone prints nothing and returns 1. |
+| `time` | A keyword, before a pipeline, with `-p`. `user` is the same as `real` and `sys` is 0. |
+| `sleep` | Checks its argument and returns at once: nothing runs in the background here. |
 | `mktemp` | `-d -u -p -t --suffix`, and a template. |
 | `/tmp` | The scratch folder, `/ServerStorage/tmp`. It is made when it is first named. |
 | `bash` / `sh` | `-c 'commands' name args`, a script by path, or piped commands, with `-e -u -o pipefail`. A shell of its own: exported variables go in, nothing comes out. |
@@ -738,7 +742,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 249 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 258 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

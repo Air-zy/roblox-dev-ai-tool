@@ -155,7 +155,7 @@ end
 
 -- The words a command can follow.
 local LEADS = { ["if"] = true, ["then"] = true, ["elif"] = true, ["else"] = true, ["while"] = true,
-	["until"] = true, ["do"] = true, ["{"] = true, ["!"] = true }
+	["until"] = true, ["do"] = true, ["{"] = true, ["!"] = true, time = true }
 local COMPARES = { ["="] = true, ["=="] = true, ["!="] = true }
 
 function Syntax.lex(text: string): { any }
@@ -433,7 +433,11 @@ function Syntax.parse(text: string): any
 		while is(";") do at += 1 end
 		while tokens[at] and not (stops[tokens[at].raw] and not tokens[at].quoted) do
 			local entry = { joiner = joiner, stages = {}, negate = false }
-			while is("!") do entry.negate = not entry.negate; at += 1 end
+			while is("!") or is("time") do
+				if is("!") then entry.negate = not entry.negate else entry.timed = "" end
+				at += 1
+				if entry.timed and is("-p") then entry.timed = "-p"; at += 1 end
+			end
 			entry.stages[1] = parseCommand()
 			while is("|") do at += 1; newlines(); entry.stages[#entry.stages + 1] = parseCommand() end
 			list[#list + 1] = entry
