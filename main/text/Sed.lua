@@ -293,8 +293,11 @@ end
 -- Does this command's address select line `index`? `active` carries the state of
 -- a /start/,/end/ range across lines, which is the only part of matching that
 -- cannot be decided from one line alone.
+--
+-- The second answer is whether the range goes on past this line. Only `c` asks:
+-- it prints its text once, where the range ends.
 local function sedSelects(command: SedCommand, index: number, line: string,
-	total: number, active: { [number]: boolean }, slot: number): boolean
+	total: number, active: { [number]: boolean }, slot: number): (boolean, boolean)
 	local function endpoint(address: SedAddress?): boolean?
 		if address == nil then
 			return nil
@@ -309,29 +312,33 @@ local function sedSelects(command: SedCommand, index: number, line: string,
 	end
 
 	if command.from == nil then
-		return true
+		return true, false
 	end
 	-- A single address, or a numeric range, both answer from this line alone.
 	if command.from == command.to then
-		return endpoint(command.from) == true
+		return endpoint(command.from) == true, false
 	end
-	if type(command.from) == "number" and type(command.to) == "number" then
-		return index >= (command.from :: number) and index <= (command.to :: number)
+	local last = command.to == "$" and total or command.to
+	if type(command.from) == "number" and type(last) == "number" then
+		return index >= (command.from :: number) and index <= last, index < last
 	end
 	-- A pattern range: on until the closing address matches.
 	if active[slot] then
-		if endpoint(command.to) == true then
-			active[slot] = false
+		if type(last) == "number" then
+			active[slot] = index < last
+			return index <= last, index < last
 		end
-		return true
+		active[slot] = endpoint(command.to) ~= true
+		return true, active[slot]
 	end
 	if endpoint(command.from) == true then
 		-- A one-line range is legal: /a/,/a/ ends where it starts only if the
 		-- closing address is checked from the NEXT line, which is what sed does.
-		active[slot] = true
-		return true
+		-- A line number already reached closes it here: /a/,2 from line 3 is line 3.
+		active[slot] = type(last) ~= "number" or index < last
+		return true, active[slot]
 	end
-	return false
+	return false, false
 end
 
 

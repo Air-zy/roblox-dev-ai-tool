@@ -35,12 +35,12 @@ design spliced `$(...)` into the raw text *before* tokenizing, which is why it
 had to refuse any substitution output containing `; | & ' " \` — that whole
 class of refusal is gone with the design that caused it.
 
-**55 commands**, from `help`:
+**56 commands**, from `help`:
 
 ```
 : [ awk basename break cat cd chmod command continue cp curl cut diff dirname du
 echo egrep exit export false fgrep file find git grep head help ln local ls
-mkdir mv printf pwd read return rm rmdir sed seq sort stat tail test touch tr
+mkdir mv printf pwd read return rm rmdir sed seq set sort stat tail test touch tr
 tree true uniq unset wc wget which whoami
 ```
 
@@ -60,9 +60,10 @@ table is pinned by a test — see **Verification**.
 | Grammar | `if/elif/else/fi`, `case/esac`, `for`, `while`, `until`, `{ }`, `( )`, `name() { }` and `function name { }`, `!`, `&&`/`\|\|`/`;`, pipelines. Compound commands take redirections and feed pipes. |
 | Quoting | Only `$ " \ \`` escape inside double quotes; single quotes are literal. Matches bash exactly. |
 | Expansion order | Brace, then tilde, then parameter/command/arithmetic, then field splitting on `IFS`, then pathname. Values are never re-lexed. |
-| Parameters | `$1 $# $@ $* $?`, `${x}`, `${#x}`, `${x-d} ${x:-d} ${x=d} ${x:=d} ${x+s} ${x:+s} ${x?m} ${x:?m}`. `"$@"` expands to one word per argument and to nothing when empty. |
+| Parameters | `$1 $# $@ $* $?`, `${x}`, `${#x}`, `${x-d} ${x:-d} ${x=d} ${x:=d} ${x+s} ${x:+s} ${x?m} ${x:?m}`, `${x#p} ${x##p} ${x%p} ${x%%p}`, `${x/p/r} ${x//p/r} ${x/#p/r} ${x/%p/r}`, `${x:off:len}`, `${x^} ${x^^} ${x,} ${x,,}`, each on `$@` too. An unquoted `&` in a replacement is the matched text, as in bash 5.2 and later. Lengths and offsets count bytes, as under `LC_ALL=C`. `"$@"` expands to one word per argument and to nothing when empty. |
+| `set` | `-e`, `-u`, `-o pipefail`, the long names, bundles like `-euo pipefail`, `+` to turn off, and `set -- args`. `-e` has bash's exemptions: a condition, the left of `&&`/`\|\|`, anything after `!`, a brace group ending in a failed `&&`, and command substitutions. |
 | Arithmetic | Own integer parser, not Luau execution. bash precedence including `**` right-associative, C truncation on `/` and `%`, `&& \|\| ?:` short-circuit (so `$((0 && 1/0))` is 0, not a division error). Exact to ±(2^53−1). |
-| Globbing | `*`, `?`, `[a-z]`, `[!x]`, across multiple path segments. Dotfiles need an explicit leading dot. Unmatched patterns pass through untouched (nullglob off). Matching is dynamic-programming, so `*a*a*a*` cannot backtrack exponentially. |
+| Globbing | `*`, `?`, `[a-z]`, `[!x]`, `[[:alpha:]]`, across multiple path segments. Dotfiles need an explicit leading dot. Unmatched patterns pass through untouched (nullglob off). Matching is dynamic-programming, so `*a*a*a*` cannot backtrack exponentially. |
 | Brace expansion | `{a,b}`, nesting, `{1..9}`, `{01..10}` zero-padded, `{a..z}`, `{1..9..2}`. Before parameters, and quoted braces stay literal. |
 | Variables | Per-Terminal, surviving shell calls. `NAME=value`, `export`, `unset`, `local`, prefix assignments (`X=1 cmd` restores, bare `X=1` persists), `local X` with no `=` declares it unset. |
 | Scoping | Subshells, pipeline stages and command substitutions fork: they see the caller's variables and functions, and their changes do not escape. Brace groups and functions share the caller's state. `exit`/`return`/`break` inside a fork end that fork only. |
@@ -72,6 +73,7 @@ table is pinned by a test — see **Verification**.
 | `printf` | Own format grammar: reusable formats, `-v`, `%s %b %c %q %d %i %u %o %x %X %e %f %g`, `*` widths, precisions, flags, escapes, 64-bit integer conversion. Only float digit conversion defers to Luau. |
 | Heredocs | `<<` expands parameters and substitutions; `<<'EOF'` does not; `<<-` strips leading tabs from body and terminator. |
 | Regex | Real BRE/ERE engine (`text/Regex.lua`), not Lua patterns in costume. `grep` is BRE, `-E`/`egrep` is ERE, `-F`/`fgrep` is literal — and `egrep`/`fgrep` are *definitions*, not aliases, so `egrep '[0-9]'` is a class. |
+| `sort` keys | Repeated `-k F.C,F.C` with `b f n r V` per key, inheriting the command's letters when a key has none; whole-line last resort, dropped by `-s` and `-u`; stable. |
 | Flag bundling | `-rn` is `-r -n`; a value letter ends its bundle (`-nA3` = `-n -A 3`). `head -20` and `-` stay operands. |
 | `head`/`tail` signs | `head -n -5` (all but last 5) and `tail -n +5` (from line 5) both carry the sign. `-c` is bytes. Multi-file `==> path <==` headers match coreutils. |
 | Pipeline status | The pipeline's status is the last stage's. `&&`/`\|\|` short-circuit. `!` inverts status only. |
@@ -89,7 +91,7 @@ table is pinned by a test — see **Verification**.
 
 ## 3. Lies — divergences that can produce a wrong answer silently
 
-Two remain, and they are the same root cause.
+Three remain. The first two are the same root cause.
 
 The list was longer. A 20-area conformance pass run **first-hand through the
 `bash` tool inside Studio** found ten more that a CLI
@@ -155,6 +157,13 @@ Script Editor shows in the gutter. An empty file is 0 lines; a file holding only
 `"\n"` is 1. Left as the only counting rule in the shell, rather than having
 `wc` disagree with `sed -n '$='` and the editor.
 
+### 3.3 `sort -V` orders odd mixes differently
+
+Digit runs compare as numbers, so `v1.9` sorts before `v1.10` and `Part9` before
+`Part10`. GNU also ranks letters before punctuation, puts `~` first and sets file
+suffixes aside, and this does not, so `a1` against `a-1` can come out the other
+way round. Every other `sort` key matched GNU over 480 random commands.
+
 ### Closed
 
 Kept as a ledger, not as prose — what was wrong is worth not re-deriving, but
@@ -191,6 +200,12 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | Tilde expanded in `A=~/x` but not `export B=~/x`, `local C=~/x` or `D=x:~/z` | expands at the head of an assignment value and after each unquoted colon |
 | `tree` stopped at depth 2 with no marker, rendering a populated directory as empty | unlimited like GNU, with a row cap that names what it dropped |
 | `mkdir existing` printed "already exists" and exited 0, so `mkdir d && cd d` entered someone else's d | refuses with `File exists`; `-p` is still the idempotent form |
+| `sort -k2,2n` ignored the letters and sorted as text, only the last `-k` counted, ties kept no order and `-s` did nothing | full key parsing, every key in turn, whole-line last resort, stable |
+| `sed '2,4c X'` printed X once per line, so `sed -i` wrote duplicates | once, where the range ends |
+| `sed 'p;s/a/b/'` printed the changed line first; `/a/,2p` from past line 2 ran to the end of the file | `p`, `=`, `i` and `c` print as they run; a range whose end has passed is one line |
+| `set` was an unknown command, so a script carried on without its `-e` | supported; an option it lacks ends the line |
+| `x=$1` as the first command of a function read the caller's `$1` | reads the function's |
+| `${x?message}` threw away what the line had already printed, and ended the caller from inside a subshell | exits that shell with 1, output kept |
 
 ---
 
@@ -302,6 +317,12 @@ is the one handler that can report output and an error together (see
 
 ### Not implemented
 
+- `set` options other than the three above. `-x` and the rest end the line with
+  the reason, where bash would carry on after an invalid one. `-E` is accepted:
+  it extends the ERR trap and there are no traps.
+- `set` options outliving their line. A leftover `-e` would end some later tool
+  call at its first empty `grep`. Positional parameters do persist, as variables do.
+- Arrays, `${!x}` and `${x@Q}`.
 - `tee`.
 - `eval`.
 - Base-N arithmetic literals: `$((2#101))`, `$((16#ff))`. Decimal, `0x` and
@@ -592,7 +613,7 @@ seen, because plain `rm x` had it too. Two more criticals from the same pass —
 a substitution's stderr aborting the line, and `$((++i))` silently not
 incrementing — are fixed and pinned against real bash.
 
-**Two divergences remain open**, and they share one cause:
+**Three divergences remain open**, and the first two share one cause:
 
 - **§3.1** a handler returns one string plus a boolean, so a command with
   several operands must choose between reporting its data and reporting its
@@ -602,6 +623,8 @@ incrementing — are fixed and pinned against real bash.
   path is handlers writing chunks; the runtime already models it.
 - **§3.2** `wc -l` counts a final line with no newline. Deliberate — the
   editor's reading, and the one a model asking "how long is this file" wants.
+- **§3.3** `sort -V` agrees with GNU on ordinary version numbers, not on every
+  mix of letters and punctuation.
 
 The security property worth stating separately, because it is not a fidelity
 question: **expansion output never re-enters the lexer.** An instance named
@@ -635,7 +658,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1` | 55 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, and `sort` and `sed` on stdin | 132 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

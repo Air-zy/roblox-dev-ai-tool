@@ -91,14 +91,14 @@ local function integer(value: string, unsigned: boolean): (number, number, boole
 	local diagnostic = (count == 0 or at <= #value) and ("printf: invalid number " .. Builtins.quote(value)) or nil
 	local invalid = diagnostic ~= nil
 	if unsigned then
-		if overflow then hi, lo = BASE - 1, BASE - 1; diagnostic = "printf: number out of range " .. value
+		if overflow then hi, lo = BASE - 1, BASE - 1; diagnostic, invalid = "printf: number out of range " .. value, true
 		elseif negative then lo = (BASE - lo) % BASE; hi = (BASE - 1 - hi + (lo == 0 and 1 or 0)) % BASE end
 		return hi, lo, false, diagnostic, invalid
 	end
 	local limitHi, limitLo = 2147483647, BASE - 1
 	if negative then limitHi, limitLo = 2147483648, 0 end
 	if overflow or hi > limitHi or hi == limitHi and lo > limitLo then
-		hi, lo = limitHi, limitLo; diagnostic = "printf: number out of range " .. value
+		hi, lo = limitHi, limitLo; diagnostic, invalid = "printf: number out of range " .. value, true
 	end
 	return hi, lo, negative and (hi ~= 0 or lo ~= 0), diagnostic, invalid
 end

@@ -6,7 +6,7 @@ local Words = require(script.Parent:WaitForChild("ShellWords"))
 local Builtins = require(script.Parent:WaitForChild("ShellBuiltins"))
 local Runtime = {}
 
-Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit" }
+Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit", "set" }
 -- Output is an ordered list of { fd, text } chunks rather than one stdout string
 -- and one stderr string. Two strings cannot record that `echo a; cat missing;
 -- echo b` wrote a, then the error, then b: replaying them stream by stream put
@@ -29,6 +29,9 @@ local function text(r: any, fd: number): string
 	return table.concat(pieces)
 end
 local function errorResult(err: any): any return result("", 2, "bash: " .. tostring(err) .. "\n") end
+-- set's options, by letter and by name. -E is accepted and ignored: it extends
+-- the ERR trap, and there are no traps.
+local OPTIONS = { e = "errexit", u = "nounset", errexit = "errexit", nounset = "nounset", pipefail = "pipefail" }
 local function validName(name: string): boolean return name:match("^[%a_][%w_]*$") ~= nil end
 
 -- POSIX special builtins. A prefix assignment in front of one PERSISTS after the
@@ -67,7 +70,7 @@ end
 -- cwd, so the seed here cannot go stale.
 local function initialState(terminal: any): any
 	return { vars = { HOME = "/", PWD = terminal:pwd() }, exported = { HOME = true, PWD = true },
-		functions = {}, args = {}, status = 0, locals = {} }
+		functions = {}, args = {}, status = 0, locals = {}, options = {} }
 end
 
 local function fork(terminal: any): any
@@ -75,7 +78,7 @@ local function fork(terminal: any): any
 	local old = terminal.shellState
 	child.shellState = {
 		vars = table.clone(old.vars), exported = table.clone(old.exported), functions = table.clone(old.functions),
-		args = table.clone(old.args), status = old.status, locals = {},
+		args = table.clone(old.args), status = old.status, locals = {}, options = table.clone(old.options),
 	}
 	-- Function context crosses a fork: `local` and `return` are still valid in a
 	-- subshell, a pipeline stage or a substitution written inside a function.
@@ -113,11 +116,15 @@ local function writesFile(node: any): boolean
 	return false
 end
 
-local function execute(ast: any, terminal: any, api: any, budget: any, input: any, depth: number): any
+-- `guarded` carries the caller's guard into a subshell or pipeline stage: inside
+-- `( ... ) || x`, set -e is off all the way down.
+local function execute(ast: any, terminal: any, api: any, budget: any, input: any, depth: number, guarded: boolean): any
 	if depth > 32 then return errorResult("shell call depth exceeds 32") end
 	local state = terminal.shellState
 	local runList, runNode
 	local loopDepth = 0
+	-- Above zero while something is testing the status, where set -e must not act.
+	local guard = guarded and 1 or 0
 	local function tick()
 		budget.steps -= 1
 		if budget.steps < 0 then error("shell execution budget exceeded (10000 steps); shorten the loop", 0) end
@@ -131,7 +138,8 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 	context.diagnostics = {}
 	context.capture = function(source)
 		local child = fork(terminal)
-		local captured = execute(Syntax.parse(source), child, api, budget, { text = "", at = 1 }, depth + 1)
+		child.shellState.options.errexit = nil -- as bash does outside POSIX mode
+		local captured = execute(Syntax.parse(source), child, api, budget, { text = "", at = 1 }, depth + 1, guard > 0)
 		context.captureStatus = captured.code
 		-- Only stdout is substituted; a diagnostic is never interpolated as a
 		-- filename or an argument. It used to ABORT the line instead, which threw
@@ -144,9 +152,20 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		if diagnostics ~= "" then context.diagnostics[#context.diagnostics + 1] = diagnostics end
 		return text(captured, 1)
 	end
-	local function expand(word: any, mode: string?): { string }
-		context.args = state.args
-		return Words.expand(word.raw, context, mode)
+	-- Every caller checks context.fatal next and returns fatal(). A throw would
+	-- take the output the line has already printed down with it.
+	local function expand(raw: string, mode: string?): { string }
+		context.args, context.nounset = state.args, state.options.nounset
+		local ok, words = pcall(Words.expand, raw, context, mode)
+		if ok then return words end
+		if type(words) ~= "table" then error(words, 0) end
+		context.fatal = words.fatal
+		return {}
+	end
+	local function fatal(): any
+		local r = result("", 1, "bash: " .. context.fatal .. "\n")
+		context.fatal, r.flow = nil, "exit"
+		return r
 	end
 	local function builtin(argv: { string }, stream: any): any?
 		local cmd = argv[1]
@@ -237,6 +256,35 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			end
 			return result()
 		end
+		if cmd == "set" then
+			if #argv == 1 then
+				local lines = {}
+				for name, value in pairs(state.vars) do lines[#lines + 1] = name .. "=" .. Builtins.quote(value) end
+				table.sort(lines); return result(table.concat(lines, "\n") .. "\n")
+			end
+			local at = 2
+			while argv[at] and argv[at] ~= "--" and argv[at]:match("^[-+].") do
+				local sign, letters = argv[at]:sub(1, 1), argv[at]:sub(2); at += 1
+				for letter in letters:gmatch(".") do
+					local name = letter
+					if letter == "o" then name = argv[at] or ""; at += 1 end
+					if letter == "E" then continue end
+					if not OPTIONS[name] or (letter == "o" and #name == 1) then
+						-- Ends the line, where bash would carry on: a script that asked
+						-- for a safety net must not run on without one.
+						local r = errorResult("set: " .. sign .. letter .. (letter == "o" and " " .. name or "")
+							.. " is not supported, so nothing after it ran; -e, -u and -o pipefail are")
+						r.flow = "exit"; return r
+					end
+					state.options[OPTIONS[name]] = sign == "-" or nil
+				end
+			end
+			if argv[at] then
+				if argv[at] == "--" then at += 1 end
+				state.args = {}; table.move(argv, at, #argv, 1, state.args)
+			end
+			return result()
+		end
 		if cmd == "unset" then
 			local start, functions = 2, false
 			if argv[start] == "-f" then functions = true; start += 1 elseif argv[start] == "-v" or argv[start] == "--" then start += 1 end
@@ -272,7 +320,8 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		for at = first, #node.words do
 			-- export/local assignment operands do not undergo splitting or globbing.
 			local assignment = (argv[1] == "export" or argv[1] == "local") and node.words[at].raw:match("^[%a_][%w_]*=")
-			for _, value in ipairs(expand(node.words[at], assignment and "assignment" or nil)) do argv[#argv + 1] = value end
+			for _, value in ipairs(expand(node.words[at].raw, assignment and "assignment" or nil)) do argv[#argv + 1] = value end
+			if context.fatal then return fatal() end
 			if #argv > 10000 then error("command expansion exceeds 10000 arguments", 0) end
 		end
 		local saved = {}
@@ -281,7 +330,9 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 				if #argv > 0 and not SPECIAL[argv[1]] and saved[assignment.name] == nil then
 					saved[assignment.name] = { state.vars[assignment.name] }
 				end
-				state.vars[assignment.name] = table.concat(Words.expand(assignment.raw, context, "assignment"))
+				local value = table.concat(expand(assignment.raw, "assignment"))
+				if context.fatal then return fatal() end
+				state.vars[assignment.name] = value
 			end
 			if #argv == 0 then return result("", context.captureStatus or 0) end
 			local bypass = false
@@ -320,11 +371,13 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		if node.kind == "simple" then return simple(node, stream) end
 		if node.kind == "function" then state.functions[node.name] = node.body; return result() end
 		if node.kind == "group" then return runList(node.body, stream) end
-		if node.kind == "subshell" then return contained(execute(node.body, fork(terminal), api, budget, stream, depth + 1)) end
+		if node.kind == "subshell" then return contained(execute(node.body, fork(terminal), api, budget, stream, depth + 1, guard > 0)) end
 		if node.kind == "if" then
 			local parts = {}
 			for _, branch in ipairs(node.branches) do
+				guard += 1
 				local condition = runList(branch.condition, stream)
+				guard -= 1
 				absorb(parts, condition, budget)
 				-- The conditions already run are carried out with the flow. Returning
 				-- the bare result dropped whatever they had printed on the way.
@@ -340,17 +393,24 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			return answer
 		end
 		if node.kind == "case" then
-			local value = table.concat(expand(node.word, "assignment"))
+			local value = table.concat(expand(node.word.raw, "assignment"))
+			if context.fatal then return fatal() end
 			for _, arm in ipairs(node.arms) do
 				for _, pattern in ipairs(arm.patterns) do
-					if Words.matches(table.concat(expand(pattern, "pattern")), value) then return runList(arm.body, stream) end
+					local glob = table.concat(expand(pattern.raw, "pattern"))
+					if context.fatal then return fatal() end
+					if Words.matches(glob, value) then return runList(arm.body, stream) end
 				end
 			end
 			return result()
 		end
 		local items = {}
 		if node.kind == "for" then
-			if node.items then for _, word in ipairs(node.items) do for _, value in ipairs(expand(word)) do items[#items + 1] = value end end
+			if node.items then
+				for _, word in ipairs(node.items) do
+					for _, value in ipairs(expand(word.raw)) do items[#items + 1] = value end
+					if context.fatal then return fatal() end
+				end
 			else items = table.clone(state.args) end
 		end
 		local parts, answer, at = {}, result(), 1
@@ -362,7 +422,9 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 					if at > #items then break end
 					state.vars[node.name] = items[at]; at += 1
 				else
+					guard += 1
 					local condition = runList(node.condition, stream)
+					guard -= 1
 					absorb(parts, condition, budget)
 					if condition.flow then answer = condition; break end
 					if (condition.code == 0) ~= (node.kind == "while") then break end
@@ -399,13 +461,15 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 				descriptors[fd] = to == "-" and { kind = "null" } or descriptors[tonumber(to)]
 				if not descriptors[fd] then return errorResult("unsupported file descriptor " .. to) end
 			else
-				local targets = redir.body ~= nil and { Syntax.literal(redir.word.raw) } or expand(redir.word)
+				local targets = redir.body ~= nil and { Syntax.literal(redir.word.raw) } or expand(redir.word.raw)
+				if context.fatal then return fatal() end
 				if #targets ~= 1 or targets[1] == "" then return errorResult("ambiguous redirect: " .. redir.word.raw) end
 				local path = targets[1]
 				if op:find("<<", 1, true) then
 					local body = redir.body
 					if redir.expand then
-						body = table.concat(Words.expand(body, context, "heredoc"))
+						body = table.concat(expand(body, "heredoc"))
+						if context.fatal then return fatal() end
 					end
 					stream = { text = body, at = 1, connected = true, preserveNewline = true }
 				elseif op:find("<", 1, true) then
@@ -465,7 +529,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 
 	function runList(list: any, stream: any): any
 		local parts, last, lastProse = {}, result("", state.status), nil
-		for _, statement in ipairs(list) do
+		for position, statement in ipairs(list) do
 			if statement.joiner == "&&" and last.code ~= 0 or statement.joiner == "||" and last.code == 0 then continue end
 			if statement.joiner == "||" then lastProse = nil end
 			if lastProse then emit(parts, 1, lastProse .. "\n", budget); lastProse = nil end
@@ -483,12 +547,18 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			local outerToFile = terminal.toFile
 			local tail = statement.stages[#statement.stages]
 			terminal.toFile = terminal.toFile or (tail ~= nil and writesFile(tail))
-			local inputStream = stream
+			-- set -e leaves a status alone when something looks at it: everything
+			-- before the last && or ||, and whatever follows a !.
+			local following = list[position + 1]
+			local tested = statement.negate or (following ~= nil and following.joiner ~= ";")
+			if tested then guard += 1 end
+			local inputStream, failing = stream, 0
 			for index, stage in ipairs(statement.stages) do
 				if #statement.stages > 1 then
 					local child = fork(terminal)
-					last = contained(execute({ { joiner = ";", stages = { stage } } }, child, api, budget, inputStream, depth + 1))
+					last = contained(execute({ { joiner = ";", stages = { stage } } }, child, api, budget, inputStream, depth + 1, guard > 0))
 				else last = runNode(stage, inputStream) end
+				if last.code ~= 0 then failing = last.code end
 				if index < #statement.stages then
 					-- A stage's stdout goes down the pipe, not to the console. Its
 					-- stderr goes to the console now, where bash puts it, rather than
@@ -499,10 +569,18 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 				inputStream = { text = text(last, 1), at = 1, connected = true, preserveNewline = last.preserveNewline }
 			end
 			terminal.toFile = outerToFile
+			if tested then guard -= 1 end
+			if state.options.pipefail then last.code = failing end
 			if statement.negate then last.code = last.code == 0 and 1 or 0 end
 			state.status = last.code
 			absorb(parts, last, budget)
 			lastProse = last.prose
+			-- A group, if, loop or case is not itself checked, only the commands in
+			-- it, so `{ false && true; }` carries on while `(false && true)` ends.
+			if state.options.errexit and last.code ~= 0 and guard == 0 and not tested and not last.flow
+				and (#statement.stages > 1 or tail.kind == "simple" or tail.kind == "subshell") then
+				last.flow = "exit"
+			end
 			if last.flow then break end
 		end
 		last.parts, last.prose = parts, lastProse
@@ -519,8 +597,15 @@ function Runtime.run(terminal: any, line: string?, api: any): (string, number)
 	terminal.toFile = nil
 	local ok, ast = pcall(Syntax.parse, line or "")
 	if not ok then terminal.shellState.status = 2; return "bash: " .. tostring(ast), 2 end
+	-- Options last one line, as a script's do: a leftover `set -e` would end some
+	-- later line at its first empty grep. Put back after, because find -exec runs
+	-- a line inside a line.
+	local state = terminal.shellState
+	local options = state.options
+	state.options = {}
 	local ran, answer = pcall(execute, ast, terminal, api, { steps = 10000, bytes = 0 },
-		{ text = "", at = 1 }, 0)
+		{ text = "", at = 1 }, 0, false)
+	state.options = options
 	if not ran then terminal.shellState.status = 2; return "bash: " .. tostring(answer), 2 end
 	terminal.shellState.status = answer.code
 	local pieces = {}

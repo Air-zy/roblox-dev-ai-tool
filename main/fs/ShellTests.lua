@@ -264,6 +264,16 @@ function Regression.run(Terminal, Shell)
 		check("printf -v MESSAGE %d invalid 2>/dev/null; echo \"$?:$MESSAGE\"", "1:0")
 		contains("echo $((1/0))", "division by zero")
 		contains("while true; do :; done", "execution budget exceeded")
+		-- A set option this shell lacks ends the line: carrying on would run the
+		-- script without the safety net it asked for. Options end with their line,
+		-- and a line run inside one by find -exec does not switch them off.
+		check("set -x; echo no", "bash: set: -x is not supported, so nothing after it ran; -e, -u and -o pipefail are")
+		check("set -e; false; echo no", "")
+		check("false; echo next", "next")
+		check("set -e; find . -name plain.txt -exec true {} \\;; echo ran; false; echo no", "ran")
+		check("echo kept; echo ${NOPE?bad}; echo no", "kept\nbash: NOPE: bad")
+		file("ranged.txt", "1\n2\n3\n4\n5\n")
+		check("sed -i '2,4c NEW' ranged.txt 2>/dev/null; cat ranged.txt", "1\nNEW\n5\n")
 		contains("echo should-not-run > forbidden.txt; if true; then echo x", "missing `fi`")
 		assert(not term:resolve("forbidden.txt"), "malformed compound command caused a write")
 		local src, dst = file("src", "return 123"), file("dst", "return 456")

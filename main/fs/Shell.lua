@@ -3069,54 +3069,109 @@ HANDLERS.grep = function(self, argv, stdin)
 	return body
 end
 
--- The part of a line sort actually compares. -k picks a field, -t says what
--- separates them, -b drops leading blanks, -f folds case. Written once because
--- sort and uniq both need "the comparable part of this line" and their two
--- answers drifting would make `sort | uniq` disagree with itself.
--- The number `sort -n` compares: leading blanks, an optional sign, digits, and
+-- The number `sort -n` compares: leading blanks, an optional minus, digits, and
 -- it stops at the first thing that is not one. Anything with no number in front
--- is zero, which is how GNU orders a line of prose against a line of counts.
+-- is zero, which is how GNU orders a line of prose against a line of counts. A
+-- plus sign is not part of a number to GNU, so +5 is zero as well.
 local function numericPrefix(text: string): number
-	return tonumber(text:match("^%s*[-+]?%d*%.?%d+") or "") or 0
+	return tonumber(text:match("^%s*%-?%d*%.?%d+") or "") or 0
 end
 
-local function sortKey(line: string, flags: { [string]: boolean },
-	values: { [string]: { string } }): string
-	local key = line
-	local field = valueOf(values, "-k")
-	if field then
-		local separator = valueOf(values, "-t")
-		local parts: { string } = {}
-		if separator and separator ~= "" then
-			-- Plain split, so a separator like "." is not read as a pattern.
-			local from = 1
-			while true do
-				local at = key:find(separator, from, true)
-				if not at then
-					parts[#parts + 1] = key:sub(from)
-					break
-				end
-				parts[#parts + 1] = key:sub(from, at - 1)
-				from = at + #separator
+type SortKey = {
+	from: number, fromChar: number, to: number?, toChar: number?,
+	skipFrom: boolean, skipTo: boolean,
+	fold: boolean, numeric: boolean, version: boolean, reverse: boolean,
+}
+
+-- One -k: FIELD[.CHAR][LETTERS][,FIELD[.CHAR][LETTERS]]. A key with no letters of
+-- its own takes the command's, so `-n -k2` is numeric and `-n -k2,2f` is not.
+local function parseSortKey(spec: string, flags: { [string]: boolean }): (SortKey?, string?)
+	local first, comma, second = spec:match("^([^,]*)(,?)(.*)$")
+	local from, fromChar, letters = first:match("^(%d+)%.?(%d*)(%a*)$")
+	local to, toChar, endLetters = second:match("^(%d+)%.?(%d*)(%a*)$")
+	if not from or (comma ~= "" and not to) then
+		return nil, string.format("invalid field specification %q, expected FIELD[.CHAR][,FIELD[.CHAR]] as in 2,2n", spec)
+	end
+	if tonumber(from) == 0 or tonumber(to or "1") == 0 then
+		return nil, string.format("field number is zero: invalid field specification %q", spec)
+	end
+	if tonumber(fromChar) == 0 then
+		return nil, string.format("character offset is zero: invalid field specification %q", spec)
+	end
+	local all = letters .. (endLetters or "")
+	local unknown = all:match("[^bfnrV]")
+	if unknown then
+		return nil, string.format("-k takes the letters b f n r V, not %q in %q", unknown, spec)
+	end
+	local function has(letter: string): boolean
+		if all == "" then
+			return flags["-" .. letter] == true
+		end
+		return all:find(letter, 1, true) ~= nil
+	end
+	return {
+		from = tonumber(from) :: number, fromChar = tonumber(fromChar) or 1,
+		to = tonumber(to or ""), toChar = tonumber(toChar or ""),
+		-- b belongs to the end it is written on; every other letter to the key.
+		skipFrom = if all == "" then has("b") else letters:find("b", 1, true) ~= nil,
+		skipTo = if all == "" then has("b") else (endLetters or ""):find("b", 1, true) ~= nil,
+		fold = has("f"), numeric = has("n"), version = has("V"), reverse = has("r"),
+	}, nil
+end
+
+-- The part of a line one key compares. Without -t a field owns the blanks in
+-- front of it, which is why -k2 sees " b" and why -b exists.
+local function sortKey(line: string, key: SortKey, separator: string?): any
+	-- Where the field after `count` others starts, and where the last of those ends.
+	local function past(count: number): (number, number)
+		local at, finish = 1, 0
+		for _ = 1, count do
+			if at > #line then
+				return #line + 1, #line
 			end
-		else
-			for word in key:gmatch("%S+") do
-				parts[#parts + 1] = word
+			if separator then
+				-- Plain, so a separator like "." is not read as a pattern.
+				local hit = line:find(separator, at, true)
+				if not hit then
+					return #line + 1, #line
+				end
+				at, finish = hit + #separator, hit - 1
+			else
+				at = line:match("^[ \t]*[^ \t]*()", at) :: any
+				finish = at - 1
 			end
 		end
-		-- `-k 2,3` is a range; the start field alone is the common form.
-		local first = tonumber(field:match("^(%d+)") or "") or 1
-		local last = tonumber(field:match(",(%d+)") or "") or #parts
-		key = table.concat(parts, separator or " ", math.min(first, #parts + 1),
-			math.min(last, #parts))
+		return at, finish
 	end
-	if flags["-b"] then
-		key = key:gsub("^%s+", "")
+	local start, finish = past(key.from - 1), #line
+	if key.skipFrom then
+		start = line:match("^[ \t]*()", start) :: any
 	end
-	if flags["-f"] then
-		key = key:lower()
+	start += key.fromChar - 1
+	if key.to and (key.toChar or 0) == 0 then
+		_, finish = past(key.to)
+	elseif key.to then
+		local at = past(key.to - 1)
+		if key.skipTo then
+			at = line:match("^[ \t]*()", at) :: any
+		end
+		finish = at + (key.toChar :: number) - 1
 	end
-	return key
+	local text = line:sub(start, finish)
+	if key.numeric then
+		-- A non-numeric line sorts as 0, which is what sort -n does rather than
+		-- erroring, and the value is read off the LEADING number, not the whole
+		-- line. Lua's tonumber demands the entire string be a number, so
+		-- "12 /Workspace/Thing" measured as 0. That shape is not an edge case
+		-- here: it is exactly what du, wc and `grep -c` print, which is most of
+		-- what anyone pipes into `sort -n`.
+		--
+		-- No exponent, deliberately: GNU reads 1e3 as 1 under -n and wants -g
+		-- for the other reading.
+		return numericPrefix(text)
+	end
+	-- Upper, not lower: GNU folds that way, which is what puts _ after Z.
+	return key.fold and text:upper() or text
 end
 
 -- Version sort: compare digit runs as numbers so Part10 comes after Part9.
@@ -3159,44 +3214,79 @@ HANDLERS.sort = function(self, argv, stdin)
 		end
 	end
 
-	local function less(a: string, b: string): boolean
-		local ka, kb = sortKey(a, flags, values), sortKey(b, flags, values)
-		if flags["-n"] then
-			-- A non-numeric line sorts as 0, which is what sort -n does rather
-			-- than erroring — and the value is read off the LEADING number, not
-			-- the whole line. Lua's tonumber demands the entire string be a
-			-- number, so "12 /Workspace/Thing" measured as 0 and fell through to
-			-- the lexical tiebreak below. That shape is not an edge case here: it
-			-- is exactly what du, wc and `grep -c` print, which is most of what
-			-- anyone pipes into `sort -n`.
-			--
-			-- No exponent, deliberately: GNU reads 1e3 as 1 under -n and wants -g
-			-- for the other reading.
-			local na, nb = numericPrefix(ka), numericPrefix(kb)
-			if na ~= nb then
-				return na < nb
-			end
-			return ka < kb
+	local separator = valueOf(values, "-t")
+	if separator == "" then
+		separator = nil
+	end
+	local keys: { SortKey } = {}
+	for _, spec in ipairs(values["-k"] or {}) do
+		local key, keyErr = parseSortKey(spec, flags)
+		if not key then
+			return fail("sort", keyErr)
 		end
-		if flags["-V"] then
-			if ka ~= kb then
-				return versionLess(ka, kb)
-			end
-			return false
+		keys[#keys + 1] = key
+	end
+	if #keys == 0 and (flags["-n"] or flags["-V"] or flags["-f"] or flags["-b"]) then
+		keys[1] = parseSortKey("1", flags) :: SortKey
+	end
+
+	-- Keys are cut once per line, not once per comparison.
+	local rows: { any } = table.create(#lines)
+	for index, line in ipairs(lines) do
+		local row: any = { line = line, index = index }
+		for at, key in ipairs(keys) do
+			row[at] = sortKey(line, key, separator)
 		end
-		return ka < kb
+		rows[index] = row
+	end
+
+	-- Negative, zero or positive. Keys in the order given, then the whole line as
+	-- the last resort, which -s and -u leave out.
+	local function compare(a: any, b: any): number
+		for at, key in ipairs(keys) do
+			local ka, kb = a[at], b[at]
+			local before, behind = ka < kb, kb < ka
+			if key.version then
+				before, behind = versionLess(ka, kb), versionLess(kb, ka)
+			end
+			if before ~= behind then
+				return before ~= key.reverse and -1 or 1
+			end
+		end
+		if a.line == b.line or (#keys > 0 and (flags["-s"] or flags["-u"])) then
+			return 0
+		end
+		return (a.line < b.line) ~= (flags["-r"] == true) and -1 or 1
 	end
 
 	-- -c only reports whether the input was already sorted; it emits nothing
 	-- else and fails when it was not, so `sort -c f && ...` means something.
 	if flags["-c"] then
-		for index = 2, #lines do
-			if less(lines[index], lines[index - 1]) then
+		for index = 2, #rows do
+			local order = compare(rows[index - 1], rows[index])
+			if order > 0 or (order == 0 and flags["-u"]) then
 				return fail("sort", string.format("line %d is out of order: %s",
 					index, lines[index]))
 			end
 		end
 		return ""
+	end
+
+	table.sort(rows, function(a, b)
+		local order = compare(a, b)
+		if order == 0 then
+			return a.index < b.index -- table.sort is not stable, and GNU's is
+		end
+		return order < 0
+	end)
+
+	-- Unique by the COMPARISON key, not the whole line, which is what makes
+	-- `sort -u -k 2` mean "one line per distinct second field".
+	lines = {}
+	for index, row in ipairs(rows) do
+		if not flags["-u"] or index == 1 or compare(rows[index - 1], row) ~= 0 then
+			lines[#lines + 1] = row.line
+		end
 	end
 
 	if flags["-R"] then
@@ -3206,28 +3296,6 @@ HANDLERS.sort = function(self, argv, stdin)
 			local j = math.random(i)
 			lines[i], lines[j] = lines[j], lines[i]
 		end
-	else
-		table.sort(lines, function(a, b)
-			if flags["-r"] then
-				return less(b, a)
-			end
-			return less(a, b)
-		end)
-	end
-
-	if flags["-u"] then
-		-- Unique by the COMPARISON key, not the whole line, which is what makes
-		-- `sort -u -k 2` mean "one line per distinct second field".
-		local seen: { [string]: boolean } = {}
-		local unique: { string } = {}
-		for _, line in ipairs(lines) do
-			local key = sortKey(line, flags, values)
-			if not seen[key] then
-				seen[key] = true
-				unique[#unique + 1] = line
-			end
-		end
-		lines = unique
 	end
 
 	local result = table.concat(lines, "\n")
@@ -3712,12 +3780,12 @@ local function applySed(commands: { SedCommand }, lines: { string }, quiet: bool
 	for index, line in ipairs(lines) do
 		local text = line
 		local deleted = false
-		local before: { string } = {}
-		local after: { string } = {}
+		local after: { string } = {} -- only `a` waits for the end of the cycle
 		local quit = false
 
 		for slot, command in ipairs(commands) do
-			if not sedSelects(command, index, text, #lines, active, slot) then
+			local selected, more = sedSelects(command, index, text, #lines, active, slot)
+			if not selected then
 				continue
 			end
 			local name = command.name
@@ -3740,7 +3808,7 @@ local function applySed(commands: { SedCommand }, lines: { string }, quiet: bool
 				-- With -n that is the whole output, which is what makes
 				-- `sed -n 's/x/y/p'` mean "show me just the changed lines".
 				if args.print and (changed :: number) > 0 then
-					after[#after + 1] = text
+					out[#out + 1] = text
 				end
 			elseif name == "y" then
 				local args = command.args
@@ -3759,24 +3827,27 @@ local function applySed(commands: { SedCommand }, lines: { string }, quiet: bool
 			elseif name == "p" then
 				-- Without -n every line prints anyway, so an explicit p doubles it
 				-- which is exactly what `sed p` does.
-				after[#after + 1] = text
+				out[#out + 1] = text
 			elseif name == "=" then
-				before[#before + 1] = tostring(index)
+				out[#out + 1] = tostring(index)
 			elseif name == "a" then
 				after[#after + 1] = command.args
 			elseif name == "i" then
-				before[#before + 1] = command.args
+				out[#out + 1] = command.args
 			elseif name == "c" then
-				text = command.args
+				-- Replaces the range as a whole and ends the cycle, printing even
+				-- under -n. Setting `text` put the replacement in once per line.
+				if not more then
+					out[#out + 1] = command.args
+				end
+				deleted = true
+				break
 			elseif name == "q" then
 				quit = true
 				break
 			end
 		end
 
-		for _, extra in ipairs(before) do
-			out[#out + 1] = extra
-		end
 		if not deleted and not quiet then
 			out[#out + 1] = text
 		end
