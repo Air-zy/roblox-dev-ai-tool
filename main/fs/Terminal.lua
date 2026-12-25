@@ -390,7 +390,8 @@ export type GrepMatch = { path: string, line: number, text: string, match: boole
 -- `include`/`exclude` filter by the instance's DISPLAYED name, which is what
 -- --include=*.luau is reaching for: the name `ls` printed. `.lua` matches the
 -- same scripts, via Fs.matchesName.
-export type GrepScope = { include: ((string) -> boolean)?, exclude: ((string) -> boolean)?, recurse: boolean? }
+export type GrepScope = { include: ((string) -> boolean)?, exclude: ((string) -> boolean)?, recurse: boolean?,
+	folders: { [string]: boolean }? }
 
 function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: Fs.GrepOpts?,
 	scopeFilter: GrepScope?): ({ GrepMatch }?, string?)
@@ -422,7 +423,7 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 		-- A script is a file, and what it holds is searched only as the folder it
 		-- also is: `grep -r x Main`. Otherwise those lines read as Main's own.
 		local file = isScript(root.inst)
-			and not (filter.recurse and Fs.stripScriptSuffix(root.typed) == nil)
+			and not (filter.recurse and Fs.isFolder(root.typed, filter.folders))
 		local branch = file and {} or root.inst:GetDescendants()
 		table.insert(branch, 1, root.inst)
 		for _, inst in ipairs(branch) do
@@ -453,7 +454,12 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 				-- the context window opens, otherwise `-C 5` would quietly return
 				-- six times the budget and evict the context that made the search
 				-- worth running, which is the one thing MAX_RESULTS exists to stop.
-				local hits, taken, refused = Fs.grepLines(splitLines(source), programs, {
+				--
+				-- Most files in a search of the whole place hold nothing it could
+				-- match, and asking that of the text at once saves reading the lines.
+				local possible = o.invert or false
+				for _, program in ipairs(programs) do possible = possible or program:possible(source) end
+				local hits, taken, refused = Fs.grepLines(possible and splitLines(source) or {}, programs, {
 					invert = o.invert,
 					only = o.only,
 					before = o.before,
@@ -568,7 +574,7 @@ function Terminal:tree(path: string?, depth: number?, opts: TreeOpts?): (string?
 			local last = index == #shown
 			local branch = last and "└── " or "├── "
 			local label = o.fullPath and instancePath(child)
-				or (child.Name .. (isScript(child) and ".luau" or ""))
+				or Fs.displayName(child)
 			if o.classify then
 				label ..= isScript(child)
 					and (Fs.modeBit(child, "x") and "*" or "")

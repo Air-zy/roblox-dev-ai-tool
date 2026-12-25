@@ -463,6 +463,12 @@ local function instancePath(inst: Instance): string
 end
 Fs.instancePath = instancePath
 
+-- `typed`, which is `inst`, as the front of its children's paths.
+function Fs.folderPath(typed: string, inst: Instance): string
+	local path = typed:gsub("/+$", "")
+	return Fs.displayName(inst) ~= inst.Name and Fs.stripScriptSuffix(path) or path
+end
+
 -- What `inst` is called when it was reached through `typed`, which is `root`:
 -- `src` gives `src/a/Main.luau`, and `.` gives `./a/Main.luau`. An empty `typed`
 -- leaves the front off, for a command that was given no path.
@@ -484,7 +490,7 @@ function Fs.under(typed: string, root: Instance, inst: Instance): string
 		parts[i], parts[#parts + 1 - i] = parts[#parts + 1 - i], parts[i]
 	end
 	local rest = table.concat(parts, "/")
-	return typed == "" and rest or (typed:gsub("/+$", "")) .. "/" .. rest
+	return typed == "" and rest or Fs.folderPath(typed, root) .. "/" .. rest
 end
 
 -- One child by name: the exact name, or a script addressed by the displayed
@@ -719,6 +725,12 @@ end
 -- Strip a script suffix, or nil when there is none to strip.
 function Fs.stripScriptSuffix(name: string): string?
 	return (stripSuffix(name))
+end
+
+-- Whether a path to a script that holds others means the folder it also is.
+-- `Main` does and `Main.luau` is the file, unless a pattern that fits both made it.
+function Fs.isFolder(typed: string, folders: { [string]: boolean }?): boolean
+	return Fs.stripScriptSuffix(typed) == nil or folders ~= nil and folders[typed] == true
 end
 
 -- Which class a NEW leaf should be, and the name to give it once the suffix is
@@ -1074,12 +1086,13 @@ function Fs.withUndo<T>(label: string, action: () -> T): (T?, string?)
 	return result, nil
 end
 
--- game and the services directly under it are not ours to move or delete.
+-- game and the services directly under it are not ours to move or delete. A file
+-- somebody wrote there is: `> /list.txt`.
 function Fs.guardProtected(inst: Instance): string?
 	if inst == game then
 		return "refusing to modify /"
 	end
-	if inst.Parent == game then
+	if inst.Parent == game and not isScript(inst) then
 		return string.format("refusing to modify the service %q", inst.Name)
 	end
 	return nil

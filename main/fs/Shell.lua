@@ -234,9 +234,11 @@ local function partition(argv: { string }, spec: FlagSpec?):
 		-- A negative NUMBER is an operand, never a flag: `head -20` is a count and
 		-- `seq 5 -1 1` is a step. The guard used to read `^%-%d+$`, integers only,
 		-- so `seq 2 -0.5 0` was taken apart into the flags -0, -. and -5. Nothing
-		-- declares a digit or a dot as a flag, so widening it can only move a
-		-- number out of the flag path and into the operands where it belongs.
-		elseif #arg > 1 and arg:sub(1, 1) == "-" and not arg:match("^%-%d*%.?%d+$") then
+		-- declares a dot as a flag, so widening it can only move a number out of
+		-- the flag path and into the operands where it belongs. `ls -1` does
+		-- declare its digit.
+		elseif #arg > 1 and arg:sub(1, 1) == "-" and (not arg:match("^%-%d*%.?%d+$")
+			or #arg == 2 and s.bool and s.bool:find(arg:sub(2), 1, true)) then
 			local rest = arg:sub(2)
 			while rest ~= "" do
 				local char = rest:sub(1, 1)
@@ -1322,9 +1324,16 @@ local function lsSort(rows: { any }, flags: { [string]: boolean })
 	end
 end
 
--- One row's worth of text, honouring -1/-l/-i/-h/-F/-p/-Q.
+-- A script that holds others is a file beside a folder: Main.luau and Main.
+local function holdsScripts(inst: Instance): boolean
+	return isScript(inst) and #inst:GetChildren() > 0 and Fs.stripScriptSuffix(inst.Name) == nil
+end
+
+-- One row's worth of text, honouring -1/-l/-i/-h/-F/-p/-Q. `row.folder` is the
+-- folder a script also is.
 local function lsRow(row: any, flags: { [string]: boolean }): string
 	local inst = row.inst
+	local file = isScript(inst) and not row.folder
 	local name = row.name
 	if flags["-q"] then
 		-- Instance names are free-form and really can hold control characters,
@@ -1337,7 +1346,7 @@ local function lsRow(row: any, flags: { [string]: boolean }): string
 	-- -F classifies everything, -p only containers. A script is a FILE here, so
 	-- it never takes the "/", it takes "*" when it will actually run.
 	if flags["-F"] or flags["-p"] then
-		if not isScript(inst) then
+		if not file then
 			name ..= "/"
 		elseif flags["-F"] and Fs.modeBit(inst, "x") then
 			name ..= "*"
@@ -1354,13 +1363,15 @@ local function lsRow(row: any, flags: { [string]: boolean }): string
 	-- reader here is a model, and on a 200-part listing that padding plus a zero
 	-- on every leaf is most of the bytes.
 	local sizeText = ""
-	if isScript(inst) then
+	if file then
 		-- Lines by default, because "how big is this file" is the question `ls -l`
 		-- is asked about code. -h asks for human-readable BYTES specifically, so
 		-- it switches the column rather than scaling a line count.
 		sizeText = flags["-h"] and string.format("  %s", Fs.humanSize(Fs.size(inst)))
 			or string.format("  %d lines", #splitLines(getSource(inst) or ""))
-	else
+	end
+	-- README.md that holds others has one row for both.
+	if not file or displayName(inst) == inst.Name then
 		-- GetChildren, NOT Fs.size. Fs.size on a container is
 		-- `#GetDescendants()`, and this branch only ever asked it "is that more
 		-- than zero" before printing the CHILD count anyway — so every row of
@@ -1372,7 +1383,7 @@ local function lsRow(row: any, flags: { [string]: boolean }): string
 		-- tests agree everywhere and only the cost differs.
 		local children = #inst:GetChildren()
 		if children > 0 then
-			sizeText = string.format("  %d children", children)
+			sizeText ..= string.format("  %d children", children)
 		end
 	end
 
@@ -1440,11 +1451,17 @@ HANDLERS.ls = function(self, argv)
 	-- instance. It carries the instance down instead.
 	local breathe = Fs.breather()
 
-	-- Listed by name rather than looked inside. Scripts are files for plain ls, but
-	-- can also own a subtree: -R lists that, and a leaf script or an explicit -d
-	-- still lists the entry.
-	local function isEntry(inst: Instance): boolean
-		return flags["-d"] or isScript(inst) and (not flags["-R"] or #inst:GetChildren() == 0)
+	-- Listed by name, looked inside, or both: `Main.luau` is the file, `Main` is
+	-- the folder, and README.md or what Main* found is the two at once.
+	local folders = (argv :: any).folders
+	local function reading(inst: Instance, path: string): (boolean, boolean)
+		if flags["-d"] then return true, false end
+		if not isScript(inst) then return false, true end
+		if #inst:GetChildren() == 0 then return true, false end
+		local both = folders ~= nil and folders[path] == true
+		if path:sub(-1) == "/" or flags["-R"] and not both then return false, true end
+		local folder = Fs.isFolder(path, folders)
+		return not folder or both or displayName(inst) == inst.Name, folder
 	end
 
 	local function show(rows: { any }, nested: boolean)
@@ -1473,13 +1490,16 @@ HANDLERS.ls = function(self, argv)
 		end
 		if not inst then return resolveErr end
 		local children = inst:GetChildren()
-		local entryOnly = flags["-d"] or path ~= nil and isEntry(inst)
+		local entryOnly = flags["-d"]
 		local rows, err
 		if entryOnly then rows = { { inst = inst, name = path or displayName(inst) } }
 		else
 			rows = {}
 			for _, child in ipairs(children) do
 				rows[#rows + 1] = { inst = child, name = displayName(child) }
+				if holdsScripts(child) and displayName(child) ~= child.Name then
+					rows[#rows + 1] = { inst = child, name = child.Name, folder = true }
+				end
 			end
 		end
 		if not rows then
@@ -1498,7 +1518,8 @@ HANDLERS.ls = function(self, argv)
 			local base = (path or "."):gsub("/+$", "")
 			base = isScript(inst) and Fs.stripScriptSuffix(base) or base
 			for _, row in ipairs(rows) do
-				if #row.inst:GetChildren() > 0 then
+				local file = isScript(row.inst) and displayName(row.inst) ~= row.inst.Name and not row.folder
+				if not file and #row.inst:GetChildren() > 0 then
 					local err2 = listOne(base .. "/" .. row.inst.Name, true, row.inst, true)
 					if err2 then
 						return err2
@@ -1534,15 +1555,17 @@ HANDLERS.ls = function(self, argv)
 			if not inst then
 				complain("ls", resolveErr)
 			else
-				local into = isEntry(inst) and entries or containers
-				into[#into + 1] = { inst = inst, name = path }
+				local file, folder = reading(inst, path)
+				if file then entries[#entries + 1] = { inst = inst, name = path } end
+				if folder then containers[#containers + 1] = { inst = inst, name = file and Fs.folderPath(path, inst) or path } end
 			end
 		end
 		lsSort(entries, flags)
 		lsSort(containers, flags)
 		show(entries, true)
+		local headed = #operands > 1 or #entries > 0 or flags["-R"] == true
 		for _, row in ipairs(containers) do
-			local walkErr = listOne(row.name, #operands > 1 or flags["-R"] == true, row.inst)
+			local walkErr = listOne(row.name, headed, row.inst)
 			if walkErr then complain("ls", walkErr) end
 		end
 	end
@@ -2597,7 +2620,7 @@ HANDLERS.find = function(self, argv)
 	for _, where in ipairs(roots) do
 		typed, root = where, self:resolve(where)
 		-- `Main.luau` is the file; what the script holds is under `Main`.
-		local file = root and isScript(root) and Fs.stripScriptSuffix(where)
+		local file = root and isScript(root) and not Fs.isFolder(where, (argv :: any).folders)
 		local batch, err = self:find(where, test, { minDepth = minDepth, maxDepth = file and 0 or maxDepth, all = acting })
 		if not batch then
 			complain("find", err)
@@ -3181,8 +3204,9 @@ HANDLERS.grep = function(self, argv, stdin)
 	local patterns: { string } = values["-e"] or {}
 	local firstOperand = 1
 	if #patterns == 0 then
+		-- "" is a pattern, and every line matches it: `grep -n "" f` numbers a file.
 		local pattern = operands[1]
-		if not pattern or pattern == "" then
+		if not pattern then
 			return fail("grep", "requires a pattern")
 		end
 		patterns = { pattern }
@@ -3313,7 +3337,8 @@ HANDLERS.grep = function(self, argv, stdin)
 	end
 
 	local recurse = flags["-r"] or flags["-R"]
-	local scope = { include = nameFilter(values["--include"]), exclude = nameFilter(values["--exclude"]), recurse = recurse }
+	local scope = { include = nameFilter(values["--include"]), exclude = nameFilter(values["--exclude"]), recurse = recurse,
+		folders = (argv :: any).folders }
 	-- A path that does not resolve is left out. -s keeps quiet about it, and it is
 	-- status 2 either way.
 	local found: { string } = {}
@@ -3338,7 +3363,7 @@ HANDLERS.grep = function(self, argv, stdin)
 	-- One file was named, and it is all that was searched.
 	local only = type(path) == "string" and self:resolve(path) or nil
 	local single = only ~= nil and getSource(only) ~= nil
-		and not (recurse and #only:GetChildren() > 0 and Fs.stripScriptSuffix(path) == nil)
+		and not (recurse and #only:GetChildren() > 0 and Fs.isFolder(path, (argv :: any).folders))
 
 	if flags["-q"] then
 		if matches == 0 then
@@ -6908,15 +6933,18 @@ function runtimeApi()
 	return {
 		breathe = Fs.breather(),
 		-- `inside` asks for what a pattern can go on into: a script only when it
-		-- holds something, and by the name its children's paths have.
+		-- holds something, and by the name its children's paths have. The second
+		-- answer is that name for each script that does.
 		list = function(term, path, inside)
 			local rows = term:ls(path) or {}
-			local names = {}
+			local names, holders = {}, {}
 			for _, row in ipairs(rows) do
-				if not inside then names[#names + 1] = row.name
+				if not inside then
+					names[#names + 1] = row.name
+					if holdsScripts(row.inst) then holders[row.name] = row.inst.Name end
 				elseif not isScript(row.inst) or #row.inst:GetChildren() > 0 then names[#names + 1] = row.inst.Name end
 			end
-			return names
+			return names, holders
 		end,
 		read = function(term, path)
 			if path == "/dev/null" then return "" end

@@ -381,7 +381,7 @@ function Regression.run(Terminal, Shell)
 			file("Grandchild", "return {}", child)
 			-- Headed by the path as it was typed.
 			local function expected(typed: string, heading: string?): string
-				return (heading or typed) .. ":\nChild.luau\n\n" .. typed .. "/Child:\nGrandchild.luau"
+				return (heading or typed) .. ":\nChild\nChild.luau\n\n" .. typed .. "/Child:\nGrandchild.luau"
 			end
 			check("ls -R " .. parent.Name, expected(parent.Name))
 			check("ls --recursive " .. parent.Name .. ".luau", expected(parent.Name, parent.Name .. ".luau"))
@@ -389,7 +389,8 @@ function Regression.run(Terminal, Shell)
 			contains("ls -R .", expected("./" .. parent.Name))
 			assert(Terminal.new(parent):shell("ls -R") == expected("."),
 				"ls -R from a script cwd missed its descendants")
-			check("ls " .. parent.Name, parent.Name)
+			check("ls " .. parent.Name, "Child\nChild.luau")
+			check("ls " .. parent.Name .. ".luau", parent.Name .. ".luau")
 			check("ls -dR " .. parent.Name, parent.Name)
 			check("ls -R " .. parent.Name .. "/Child/Grandchild", parent.Name .. "/Child/Grandchild")
 			parent:Destroy()
@@ -687,7 +688,19 @@ function Regression.run(Terminal, Shell)
 		check("cd src; find .. -name notes.md | sort; cd ..", "../old/notes.md\n../src/notes.md")
 		check("echo src/*.luau src/*/*; for d in src/*/; do echo $d; done",
 			"src/Main.luau src/Main/Child.luau src/lib/Util.spec.luau\nsrc/Main/\nsrc/lib/")
-		check("ls src src/lib", "src:\nMain.luau\nlib\nnotes.md\n\nsrc/lib:\nUtil.spec.luau")
+		check("ls src src/lib", "src:\nMain\nMain.luau\nlib\nnotes.md\n\nsrc/lib:\nUtil.spec.luau")
+		-- A pattern that fits the script and the folder names both, as it would there.
+		check("grep -rn return src/M* | sort; grep -rl return src/*.luau; grep -rl return src/* | wc -l; grep -rn 'return 1' src/Main.l*",
+			"src/Main.luau:1:return 1\nsrc/Main/Child.luau:1:return 9\nsrc/Main.luau\n3\n1:return 1")
+		check("find src/M*; find src/*.luau; ls src/M*; ls -d src/M*; cat src/M*; ls -1 src/lib; cd src; ls -1 | head -2; cd ..",
+			"src/Main.luau\nsrc/Main/Child.luau\nsrc/Main.luau\nsrc/Main.luau\n\nsrc/Main:\nChild.luau\nsrc/Main.luau\nreturn 1\nUtil.spec.luau\nMain\nMain.luau")
+		-- A name that keeps its own ending is the file and the folder at once.
+		check("echo in > src/notes.md/in.md; ls src/notes.md; ls src/notes.md/; ls -l src | grep notes; rm src/notes.md/in.md 2>/dev/null",
+			"src/notes.md\n\nsrc/notes.md:\nin.md\nin.md\n-a-  notes.md [ModuleScript]  1 lines  1 children")
+		contains("tree src", "── notes.md  [")
+		check("printf 'a\\n\\nb\\n' > src/lib/n.md; grep -n '' src/lib/n.md; grep -c '' src/lib/n.md; grep -vc '' src/lib/n.md; rm src/lib/n.md 2>/dev/null",
+			"1:a\n2:\n3:b\n3\n0")
+		check("echo q > /shellTestTop.txt; rm /shellTestTop.txt 2>/dev/null; ls /shellTestTop.txt 2>/dev/null; echo $?", "2")
 		check("find src/lib -name '*.luau' -exec wc -l {} \\;; stat -c %n src/Main.luau", "1 src/lib/Util.spec.luau\nsrc/Main.luau")
 		-- The file is the file: what it holds is not searched, compared or listed as it.
 		check("grep -n return src/Main.luau; grep -rn return src/Main.luau; grep -c return src/Main.luau", "1:return 1\n1:return 1\n1")

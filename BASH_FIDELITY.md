@@ -268,6 +268,11 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `grep` over several files sent its path headers down a pipe, so `grep -rn x . \| wc -l` counted them | `path:N:text` into a pipe, a `$( )` or a file |
 | `tree -I Test` hid every name containing `Test`, `a\|b` was one pattern, and `-P` showed only top-level matches | whole names, two patterns, and the containers on the way to a match |
 | `grep --include=Main.luau` also matched `MyMain.luau`, in any case, and only the last `--include` counted | the whole name, any number of them |
+| `grep -r x src/*`, `grep -r x Main*` and `find Main*` left out the scripts inside a script | a pattern that fits the folder goes into it |
+| `ls Main` printed `Main`, so nothing said that it holds scripts | what it holds; the folder is listed beside the file |
+| `grep -n "" f` was an error, and `ls -1` looked for a file named `-1` | every line; one name a line |
+| `tree` called `README.md` `README.md.luau` | one name everywhere |
+| `echo x > /a.txt; rm /a.txt` refused to touch "the service" | removed |
 | `tr -cd '[:print:]'` deleted everything and `[:blank:]` was read as letters; `tr -s a b` took `b` for a file | both classes, and two sets with `-s` |
 | `cat -n x y` numbered each file from 1 | one stream |
 | `sed s/a/b/ x y` put `head`'s `==> x <==` between files and restarted line numbers and `$` in each | one stream, as GNU; `-i` and `-s` still go file by file |
@@ -316,12 +321,13 @@ Correct calls, listed so they are not mistaken for the section above.
 - **`ls /` collapses empty services** with a count and a way to see them
   (`ls -a /`). Studio instantiates 100+ services whether the place uses them or
   not.
-- **A script that holds others is listed once**, as `Main.luau`. What it holds is
-  under `Main/`, and `cd Main`, `ls -R`, `find` and `*/` all go in there, but no
-  separate `Main` appears beside the file.
-- **`ls -R` traverses script children.** A Script, LocalScript or ModuleScript
-  can own a subtree, so recursive listing descends into it. Plain `ls script`
-  still lists the script itself, as does `ls -dR script`.
+- **A script that holds others is a file and a folder.** `ls` lists both,
+  `Main.luau` and `Main`; `ls Main` is what it holds and `ls Main.luau` the file.
+  `cat Main` still reads the script, and `*` and `find` name it once, as the file,
+  so a loop does not read it twice; `grep -r x M*`, `find M*` and `ls M*` go into
+  the folder all the same. `README.md` has one name for both, so `ls README.md`
+  lists the file and then what is in it.
+- **`ls -R Main.luau` goes in too**, where GNU would list a file.
 - **A mutation announces what it did, on stderr.** `touch`, `rm`, `mkdir`,
   `rmdir`, `cp`, `mv`, `sed -i` and `find -delete` are silent on success in
   POSIX; here they say what changed, because a transcript that does not is
@@ -506,10 +512,13 @@ instance, and records the paths it actually read so `-L` does not re-walk.
 **Good:**
 - Patterns compile **once per command**, not per line.
 - Two fast paths in `Regex.compile`: a wholly-literal pattern never enters the
-  engine (`string.find` plain), and otherwise a **required-substring prefilter**
-  is extracted from the top-level char run and `string.find`-ed first. This is
-  what real grep does with Boyer-Moore. Prefilter is skip-only — it can produce
+  engine (`string.find` plain), and otherwise the **fixed texts every match has
+  to hold** are `string.find`-ed first: all of them, or one per branch of `a\|b`.
+  This is what real grep does with Boyer-Moore. It is skip-only — it can produce
   false negatives for the *skip*, never change a match.
+- The same question is asked of the whole file before its lines are split. On a
+  game with 2,386 scripts (11 MB) `grep -rn "a\|b\|c" /` went from 35 s to 0.1 s
+  in the Luau CLI; the branches used to have no fast path at all.
 - `anchored` — a leading `^` tries exactly one start position.
 - Step budget is per `find()` over the whole scan, so it cannot reset per start.
 - `Fs.breather()` yields a frame every 1/60s of held thread — a 10k-instance
@@ -749,7 +758,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 274 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 276 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

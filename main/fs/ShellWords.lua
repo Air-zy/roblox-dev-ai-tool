@@ -570,7 +570,9 @@ local function braces(raw: string, depth: number): { string }
 	return { raw }
 end
 
-local function paths(field: any, context: any): { string }
+-- `folders` collects the paths that name a script which holds others, when the
+-- pattern fits its folder too: Main* is Main.luau and Main, *.luau only the file.
+local function paths(field: any, context: any, folders: { [string]: boolean }): { string }
 	if not field.magic then return { field.text } end
 	local options = context.options
 	local absolute = field.text:sub(1, 1) == "/"
@@ -603,9 +605,12 @@ local function paths(field: any, context: any): { string }
 			elseif not segment:find("[*?%[]") and not segment:find("[@+!]%(") then
 				nextPaths[#nextPaths + 1] = prefix .. segment:gsub("\\(.)", "%1")
 			else
-				for _, name in ipairs(context.list(parent == "" and "." or parent, slash ~= "")) do
+				local names, holders = context.list(parent == "" and "." or parent, slash ~= "")
+				for _, name in ipairs(names) do
 					if shown(name, segment) and Words.matches(segment, name) then
 						nextPaths[#nextPaths + 1] = prefix .. name
+						local folder = slash == "" and holders and holders[name]
+						if folder and Words.matches(segment, folder) then folders[prefix .. name] = true end
 					end
 				end
 			end
@@ -629,7 +634,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 	if depth > 32 then bad("parameter expansion nested more than 32 deep") end
 	local split = mode == nil
 	local variants = split and braces(raw, 0) or { raw }
-	local result = {}
+	local result: any, folders = {}, {}
 	for _, variant in ipairs(variants) do
 		local function emptyField() return { parts = {}, patterns = {}, bytes = 0, magic = false, keep = false } end
 		-- `quoted` is inside the word of a "${x:-word}", where a double quote is
@@ -889,11 +894,12 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 		flush(not split)
 		for _, part in ipairs(fields) do
 			if mode == "pattern" or mode == "regex" then result[#result + 1] = part.pattern
-			elseif split then for _, path in ipairs(paths(part, context)) do result[#result + 1] = path end
+			elseif split then for _, path in ipairs(paths(part, context, folders)) do result[#result + 1] = path end
 			else result[#result + 1] = part.text end
 			if #result > MAX_WORDS then bad("expansion exceeds 10000 words") end
 		end
 	end
+	if next(folders) then result.folders = folders end
 	return result
 end
 

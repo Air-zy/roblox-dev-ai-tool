@@ -774,13 +774,14 @@ end
 -- Luau backtracker is far slower than string.find.
 --
 --   literal    the whole pattern is plain text -> never enter the engine
---   prefilter  some substring MUST appear in any match -> string.find for it
---              first and skip the line outright when it is absent
+--   needs      some substrings MUST appear in any match, or one of several for
+--              `a\|b` -> string.find for them first and skip the line outright
+--              when they are not there
 --
 -- This is what real grep does (it runs Boyer-Moore before the automaton). The
 -- prefilter is only ever allowed to produce FALSE NEGATIVES for the skip, never
--- to change a match, which is why it is taken exclusively from a top-level
--- sequence of required characters.
+-- to change a match, which is why it is taken exclusively from characters that
+-- are required.
 local function literalOf(node: Node): string?
 	if node.kind ~= "seq" then
 		return nil
@@ -795,14 +796,30 @@ local function literalOf(node: Node): string?
 	return table.concat(chars)
 end
 
-local function prefilterOf(node: Node): string?
-	if node.kind ~= "seq" then
+-- A text, or several of which all or any have to be there.
+type Need = string | { any: boolean, [number]: any }
+
+local function needOf(node: Node, fold: boolean): Need?
+	if node.kind == "alt" then
+		-- A branch that promises nothing leaves nothing to look for.
+		local need: any = { any = true }
+		for index, branch in ipairs(node.branches) do
+			need[index] = needOf(branch, fold)
+			if not need[index] then return nil end
+		end
+		return need
+	elseif node.kind == "group" then
+		return needOf(node.body, fold)
+	elseif node.kind == "repeat" then
+		return node.min >= 1 and needOf(node.body, fold) or nil
+	elseif node.kind ~= "seq" then
 		return nil
 	end
-	local best, current = "", {}
+	local need: any, current: { string } = { any = false }, {}
 	local function close()
-		if #current > #best then
-			best = table.concat(current)
+		if #current >= 2 then
+			local run = table.concat(current)
+			need[#need + 1] = fold and run:lower() or run
 		end
 		current = {}
 	end
@@ -821,10 +838,19 @@ local function prefilterOf(node: Node): string?
 			end
 		else
 			close()
+			need[#need + 1] = needOf(item, fold)
 		end
 	end
 	close()
-	return #best >= 2 and best or nil
+	return #need > 1 and need or need[1]
+end
+
+local function holds(need: any, text: string): boolean
+	if type(need) == "string" then return string.find(text, need, 1, true) ~= nil end
+	for _, part in ipairs(need) do
+		if holds(part, text) == need.any then return need.any end
+	end
+	return not need.any
 end
 
 export type Program = {
@@ -852,6 +878,20 @@ local function longest(program: any, subject: string, start: number, finish: num
 	return finish, caps
 end
 
+-- Whether `subject`, a line or a whole file, holds what a match has to. False is
+-- certain and true is not.
+function Program:possible(subject: string): boolean
+	if self.literal then return string.find(subject, self.literal, 1, true) ~= nil end
+	if not self.need then return true end
+	-- Case-insensitively, the need was lowercased at compile time and the
+	-- line is lowercased here. That costs one allocation per line and saves
+	-- entering the backtracker at all on every line that cannot match, which
+	-- is nearly all of them in a real search. Before this, `grep -i` had NO
+	-- fast path — both were disabled wholesale because they compare bytes —
+	-- so it ran the full engine over every line of every script in the place.
+	return holds(self.need, if self.ignoreCase then subject:lower() else subject)
+end
+
 -- With `any` only whether it matches is asked, not how far.
 function Program:find(subject: string, init: number?, any: boolean?): (number?, number?, { string })
 	local from = init or 1
@@ -859,17 +899,8 @@ function Program:find(subject: string, init: number?, any: boolean?): (number?, 
 		local start, finish = string.find(subject, self.literal, from, true)
 		return start, finish, {}
 	end
-	if self.prefilter then
-		-- Case-insensitively, the needle was lowercased at compile time and the
-		-- line is lowercased here. That costs one allocation per line and saves
-		-- entering the backtracker at all on every line that cannot match, which
-		-- is nearly all of them in a real search. Before this, `grep -i` had NO
-		-- fast path — both were disabled wholesale because they compare bytes —
-		-- so it ran the full engine over every line of every script in the place.
-		local haystack = if self.ignoreCase then subject:lower() else subject
-		if not string.find(haystack, self.prefilter, 1, true) then
-			return nil, nil, {}
-		end
+	if not self:possible(subject) then
+		return nil, nil, {}
 	end
 
 	-- One state for the whole scan, so the step budget covers every start
@@ -930,10 +961,7 @@ function Regex.compile(source: string, opts: { ere: boolean?, ignoreCase: boolea
 		program.literal = literalOf(root)
 	end
 	if not program.literal then
-		local prefilter = prefilterOf(root)
-		program.prefilter = if prefilter and program.ignoreCase
-			then prefilter:lower()
-			else prefilter
+		program.need = needOf(root, program.ignoreCase)
 	end
 	return (program :: any) :: Program, nil
 end
@@ -1098,21 +1126,28 @@ function Regex.selfTest(): (boolean, string?)
 	-- two ever stop folding the same way the filter starts rejecting real hits —
 	-- silently, and only for `grep -i`, which is the search a person reaches for
 	-- when the first one found nothing.
+	local function shown(need: any): string
+		if type(need) ~= "table" then return need or "" end
+		local parts = {}
+		for index, part in ipairs(need) do parts[index] = type(part) == "table" and "(" .. shown(part) .. ")" or part end
+		return table.concat(parts, need.any and "|" or "&")
+	end
 	for _, fold in ipairs({ false, true }) do
-		for _, pattern in ipairs({ "foo\\d+bar", "ab+c", "^start[0-9]", "x(y|z)w", "Humanoid" }) do
+		for _, pattern in ipairs({ "foo\\d+bar", "ab+c", "^start[0-9]", "x(y|z)w", "Humanoid",
+			"foo|start", "(foo|ab)+[0-9b]", "(abb|x)?yw", "no(thing|t)|z", "^(HUM|x)y|bar$" }) do
 			local program = Regex.compile(pattern, { ere = true, ignoreCase = fold }) :: any
-			if program.prefilter then
+			if program.need then
 				for _, subject in ipairs({ "foo12bar", "abbbc", "start7", "xyw", "nothing here",
 					"fooXbar", "FOO12BAR", "the HUMANOID here", "Humanoid" }) do
 					local withFilter = program:find(subject)
-					local saved = program.prefilter
-					program.prefilter = nil
+					local saved = program.need
+					program.need = nil
 					local without = program:find(subject)
-					program.prefilter = saved
+					program.need = saved
 					if withFilter ~= without then
 						return false, string.format(
 							"prefilter %q changed the result of %q on %q (ignoreCase=%s)",
-							saved, pattern, subject, tostring(fold))
+							shown(saved), pattern, subject, tostring(fold))
 					end
 				end
 			end
@@ -1125,9 +1160,17 @@ function Regex.selfTest(): (boolean, string?)
 	-- performance cliff: correct answers, arbitrarily slowly.
 	do
 		local program = Regex.compile("Humanoid", { ere = true, ignoreCase = true }) :: any
-		if program.prefilter ~= "humanoid" then
+		if program.need ~= "humanoid" then
 			return false, "case-insensitive compile lost its prefilter: "
-				.. tostring(program.prefilter)
+				.. shown(program.need)
+		end
+		-- One word of several, which is most searches: `grep -r "a\|b"` over a big
+		-- place took a hundred times what `grep -r a` did.
+		for pattern, want in pairs({ ["dash|(dodge|roll)s?"] = "dash|(dodge|roll)", ["\\b(CD|cooldown)\\b"] = "CD|cooldown",
+			["function .*[cC]an(Dash|Roll) *="] = "function &an&(Dash|Roll)", ["ab+cd|x{2,}yz"] = "(ab&cd)|yz",
+			["dash|."] = "", ["(dash|roll)?x"] = "" }) do
+			local got = shown((Regex.compile(pattern, { ere = true }) :: any).need)
+			if got ~= want then return false, string.format("%q looks for %q first, not %q", pattern, got, want) end
 		end
 	end
 

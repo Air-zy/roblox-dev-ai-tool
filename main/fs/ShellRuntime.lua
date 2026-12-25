@@ -911,7 +911,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 	end
 
 	local function simple(node: any, stream: any): any
-		local assignments, argv, first = {}, {}, 1
+		local assignments, argv: any, first = {}, {}, 1
 		context.captureStatus = nil
 		while node.words[first] do
 			local name, place, append, raw = Syntax.assignment(node.words[first].raw)
@@ -931,7 +931,12 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 				declared[#declared + 1] = { name = name, values = elements(name, word.items, append, map) }
 				argv[#argv + 1] = name
 			else
-				for _, value in ipairs(expand(word.raw, name and "assignment" or nil)) do argv[#argv + 1] = value end
+				local values: any = expand(word.raw, name and "assignment" or nil)
+				for _, value in ipairs(values) do argv[#argv + 1] = value end
+				for path in values.folders or {} do
+					argv.folders = argv.folders or {}
+					argv.folders[path] = true
+				end
 			end
 			if context.fatal then return fatal() end
 			if #argv > 10000 then error("command expansion exceeds 10000 arguments", 0) end
