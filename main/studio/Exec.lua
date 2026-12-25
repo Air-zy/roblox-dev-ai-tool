@@ -53,8 +53,10 @@ end
 -- it would fix the top level and leave nested staleness untouched, which looks
 -- like freshness and is not. Ceiling: an Actor gets its own module cache and is
 -- the only thing that makes nested requires genuinely fresh.
+-- The module returns a function, and that is what runs the chunk: require gives a
+-- module a thread of its own, which nobody else can look at or cancel.
 local PROLOGUE = {
-	'local __out = {}',
+	'return function() local __out = {}',
 	'local function __fmt(...) local n = select("#", ...) local p = table.create(n) for i = 1, n do p[i] = tostring((select(i, ...))) end return table.concat(p, " ") end',
 	'local print = function(...) table.insert(__out, __fmt(...)) end',
 	'local warn = function(...) table.insert(__out, "[warn] " .. __fmt(...)) end',
@@ -84,7 +86,7 @@ local PROLOGUE = {
 }
 local EPILOGUE = {
 	'end))',
-	'return { ok = __res[1], ret = table.move(__res, 2, __res.n, 1, { n = __res.n - 1 }), out = __out, required = __required, elapsed = os.clock() - __clock }',
+	'return { ok = __res[1], ret = table.move(__res, 2, __res.n, 1, { n = __res.n - 1 }), out = __out, required = __required, elapsed = os.clock() - __clock } end',
 }
 local PROLOGUE_LINES = #PROLOGUE
 
@@ -265,7 +267,7 @@ local function runSource(self: any, code: string?, home: Instance?): (string?, s
 	local finished = false
 	local thread = coroutine.create(function()
 		ranOk, requireErr = pcall(function()
-			result = require(module)
+			result = (require(module) :: any)()
 		end)
 		finished = true
 	end)
@@ -275,11 +277,18 @@ local function runSource(self: any, code: string?, home: Instance?): (string?, s
 	if not resumed then
 		ranOk, requireErr, finished = false, resumeErr, true
 	end
-	-- A frame the chunk worked through is a long one, and a frame it only waited in
-	-- is not, so only a little of each counts as waiting.
+	-- Waiting is being parked in something that may never come back. task.wait does
+	-- by itself, and a module being required may be at work between pauses of its
+	-- own, until the engine warns that it is not.
+	local function parked(): boolean
+		local at = debug.info(thread, 0, "n")
+		if at == "wait" then return false end
+		return at ~= "require" or table.concat(escaped):find("Infinite yield possible", 1, true) ~= nil
+	end
 	local waited, started = 0, os.clock()
 	while not finished and waited < RUN_TIMEOUT and os.clock() - started < WORK_TIMEOUT do
-		waited += math.min(task.wait(), 0.05)
+		local passed = task.wait()
+		waited = if parked() then waited + passed else 0
 	end
 
 	-- One frame before disconnecting, and it is not politeness, without it this
@@ -366,7 +375,7 @@ local function runSource(self: any, code: string?, home: Instance?): (string?, s
 	-- LocalPlayer, a RemoteEvent's reply, an instance streamed in at runtime.
 	if timedOut then
 		local failure = if waited < RUN_TIMEOUT
-			then { string.format("gave up after %gs of work — do less in one run", WORK_TIMEOUT) }
+			then { string.format("gave up after %gs in all — do less in one run", WORK_TIMEOUT) }
 			else {
 				string.format("gave up after %gs — suspended on a wait, not looping", RUN_TIMEOUT),
 				"nothing runs here: LocalPlayer is nil, no events fire. WaitForChild(name, 1) returns nil instead of hanging",
@@ -593,13 +602,30 @@ return tostring(a) .. "/" .. tostring(b) .. "/" .. tostring(c)
 		-- leave every later run on a fractional budget.
 		local saved = RUN_TIMEOUT
 		RUN_TIMEOUT = 0.5
-		-- A plain long wait, not WaitForChild. Both park the chunk forever, which
+		-- An event that never fires, not WaitForChild. Both park the chunk forever, which
 		-- is all this checks, but WaitForChild also makes the ENGINE print
 		-- "Infinite yield possible" into the output five seconds later, long
 		-- after the run was given up on: a warning about a probe, in the log the
 		-- agent reads, every time the self-check runs.
-		local hung, hungErr = runSource(term, "task.wait(1e9)")
-		RUN_TIMEOUT = saved
+		local hung, hungErr = runSource(term, "Instance.new(\"BindableEvent\").Event:Wait()")
+		-- One that pauses is not waiting, however long it goes on, and nor is one
+		-- whose module does. What ends those is the time for the whole run.
+		local slow = Instance.new("ModuleScript")
+		slow.Name = "AgentSlowProbe"
+		slow.Source = "for _ = 1, 7 do task.wait(0.1) end return \"slow\""
+		slow.Parent = ServerStorage
+		local pausing, pausingErr = runSource(term, "for _ = 1, 7 do task.wait(0.1) end\nreturn require(game.ServerStorage.AgentSlowProbe)")
+		slow:Destroy()
+		local savedWork = WORK_TIMEOUT
+		WORK_TIMEOUT = 0.3
+		local endless, endlessErr = runSource(term, "while true do task.wait() end")
+		RUN_TIMEOUT, WORK_TIMEOUT = saved, savedWork
+		if not pausing or not pausing:find("slow", 1, true) then
+			return false, "a chunk that pauses was taken for one that waits:\n" .. tostring(pausing or pausingErr)
+		end
+		if endless or not tostring(endlessErr):find("0.3s in all", 1, true) then
+			return false, "an endless loop that pauses was not ended:\n" .. tostring(endless or endlessErr)
+		end
 		if hung then
 			return false, "a chunk waiting on a child that never arrives returned success:\n" .. hung
 		end

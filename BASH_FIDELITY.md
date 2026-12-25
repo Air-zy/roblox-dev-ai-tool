@@ -102,7 +102,7 @@ table is pinned by a test — see **Verification**.
 | `getopts` | Letters, arguments, `:` first for silence, `--`, and `OPTIND` set back to 1. |
 | `realpath` / `readlink` | `-e -m -s -q --relative-to`, and `readlink -f -e -m`. Nothing is a link, so `readlink` alone prints nothing and returns 1. |
 | `time` | A keyword, before a pipeline, with `-p`. `user` is the same as `real` and `sys` is 0. |
-| `sleep` | Checks its argument and returns at once: nothing runs in the background here. |
+| `sleep` | Waits, for 120 seconds in one line at most. More than that ends the line. |
 | `mktemp` | `-d -u -p -t --suffix`, and a template. |
 | `/tmp` | The scratch folder, `/ServerStorage/tmp`. It is made when it is first named. |
 | `bash` / `sh` | `-c 'commands' name args`, a script by path, or piped commands, with `-e -u -o pipefail`. A shell of its own: exported variables go in, nothing comes out. |

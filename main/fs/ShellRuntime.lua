@@ -38,6 +38,8 @@ local OPTIONS = { e = "errexit", u = "nounset", errexit = "errexit", nounset = "
 local SHOPTS = { dotglob = true, extglob = true, globstar = true, nullglob = true }
 local SIGNALS = {}
 for word in ("HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM CHLD CONT STOP TSTP TTIN TTOU WINCH 1 2 3 6 9 13 14 15"):gmatch("%S+") do SIGNALS[word] = true end
+-- What `sleep` may take of one line, in seconds, and what it has taken.
+local MAX_SLEEP, slept = 120, 0
 local KEYWORDS = {}
 Runtime.KEYWORDS = KEYWORDS
 for word in ("if then elif else fi for while until do done case esac in function time { } ! [[ ]]"):gmatch("%S+") do KEYWORDS[word] = true end
@@ -656,11 +658,23 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			state.vars.OPTIND, state.vars[name] = tostring(index), found
 			return result("", 0, err)
 		end
-		-- Nothing runs in the background here, so there is nothing to wait for.
+		-- The shell runs nothing in the background, but what a script left running
+		-- goes on. A line may wait for MAX_SLEEP in all, so a loop that polls ends.
 		if cmd == "sleep" then
 			if not argv[2] then return errorResult("sleep: missing operand") end
+			local seconds = 0
 			for at = 2, #argv do
-				if not argv[at]:find("^%d*%.?%d+[smhd]?$") then return errorResult("sleep: invalid time interval '" .. argv[at] .. "'") end
+				local number, unit = argv[at]:match("^(%d*%.?%d+)([smhd]?)$")
+				if not number then return errorResult("sleep: invalid time interval '" .. argv[at] .. "'") end
+				seconds += tonumber(number) :: number * (({ m = 60, h = 3600, d = 86400 } :: any)[unit] or 1)
+			end
+			local allowed = math.min(seconds, MAX_SLEEP - slept)
+			slept += allowed
+			-- Not from inside a gsub, which cannot be left: $(sleep 1) in some words.
+			if allowed > 0 and coroutine.isyieldable() and task then task.wait(allowed) end
+			if allowed < seconds then
+				local r = errorResult("sleep: a line may wait for " .. MAX_SLEEP .. "s in all, so nothing after it ran")
+				r.flow = "exit"; return r
 			end
 			return result()
 		end
@@ -1332,7 +1346,7 @@ function Runtime.run(terminal: any, line: string?, api: any): (string, number)
 	-- Cleared per line, not per statement: the restore in runList is on the happy
 	-- path, and a Terminal outlives the line it ran, so a throw between the two
 	-- would leave every cap off for the rest of the session.
-	terminal.toFile = nil
+	terminal.toFile, slept = nil, 0
 	local ok, ast = pcall(Syntax.parse, line or "")
 	if not ok then terminal.shellState.status = 2; return "bash: " .. tostring(ast), 2 end
 	-- Options last one line, as a script's do: a leftover `set -e` would end some
