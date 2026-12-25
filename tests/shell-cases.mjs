@@ -244,4 +244,6 @@ export default [
   'readonly X=1; readonly X=2 2>/dev/null; echo "s$?"; unset X 2>/dev/null; echo $?; export X=3 2>/dev/null; echo $?; f(){ local X=2; echo $?; }; f 2>/dev/null; g() { local -r z=$1; echo $z; }; g 1; g 2; z=5; echo $z $X',
   'shopt -s nullglob; echo a *.zz b; for f in *.zz; do echo never; done; shopt -u nullglob; echo *.zz; shopt -q extglob; echo $?; shopt extglob nullglob; if !(false); then echo neg; fi; !(true) || echo neg2; echo a@b.c \'x!(y)\'',
   'x=\'f(1)\'; case $x in f\\(*\\)) echo call;; esac; [[ $x == *"(1)" ]] && echo q; echo "${x%(*}" ${x//[()]/_}; e=a+b; [[ $e == a+b ]] && echo plus; [[ "a)" == ?")" ]] && echo paren',
+  'shopt -s extglob\nfor f in a.luau lib notes.md; do case $f in *.@(lua|luau)) echo "script $f";; !(lib)) echo "other $f";; *) echo "folder $f";; esac; done; for f in x y; do case $f in\n  !(x))\n    echo n;;\n\n  !(y)) echo m;;\nesac; done',
+  '!(true) || echo t; echo a |\ncat; if true; then !(false) && echo u; fi; if !(false); then echo v; fi; true && !(false) && echo w',
 ];

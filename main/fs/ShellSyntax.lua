@@ -214,9 +214,14 @@ function Syntax.lex(text: string): { any }
 				local items, finish = nil, nil
 				if array then items, finish = arrayItems(text, i + #array)
 				else
-					local previous = tokens[#tokens]
+					-- After `in` and `;;`, on whatever line, it is a case's pattern.
+					local back = #tokens
+					while tokens[back] and tokens[back].newline do back -= 1 end
+					local previous, before = tokens[#tokens], tokens[back]
 					local command = not previous or LEADS[previous.raw]
-						or previous.op and not previous.raw:find("[<>]")
+						or previous.op and not previous.raw:find("[<>]") and before ~= nil
+						and before.raw ~= ";;" and before.raw ~= "in"
+						or before == nil
 					if conditional then command = not COMPARES[previous.raw] end
 					finish = scanWord(text, i + (element and #element or 0), regex, command)
 				end
