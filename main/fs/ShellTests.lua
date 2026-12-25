@@ -562,7 +562,7 @@ function Regression.run(Terminal, Shell)
 		check("find 'x y' -name '*.txt' -exec printf '%s,' z \\;", "z,z,")
 		check("{ echo t | tee 'x y/t1' 'x y/t2' | cat; echo u | tee -a 'x y/t1' > /dev/null; cat 'x y/t1'; echo z | tee no/x; echo $?; } 2>/dev/null",
 			"t\nt\nu\nz\n1")
-		check("cd 'x y'; echo 'echo $0 $1' > s.sh 2>/dev/null; bash s.sh q; bash no.sh 2>/dev/null; echo $?; echo q | grep -rhc one; cd ..", "s.sh q\n127\n2")
+		check("cd 'x y'; echo 'echo $0 $1' > s.sh 2>/dev/null; bash s.sh q; bash no.sh 2>/dev/null; echo $?; echo q | grep -rhc one | sort -r; cd ..", "s.sh q\n127\n1\n1\n0\n0\n0")
 		contains("find 'x y' -name '*.txt' -print0 | xargs -0 rm", "removed")
 		term:shell("rm -r 'x y'")
 		-- --include is a glob over the whole name, and repeats.
@@ -691,6 +691,13 @@ function Regression.run(Terminal, Shell)
 		check("find src/lib -name '*.luau' -exec wc -l {} \\;; stat -c %n src/Main.luau", "1 src/lib/Util.spec.luau\nsrc/Main.luau")
 		-- The file is the file: what it holds is not searched, compared or listed as it.
 		check("grep -n return src/Main.luau; grep -rn return src/Main.luau; grep -c return src/Main.luau", "1:return 1\n1:return 1\n1")
+		-- Every file is counted, the ones without a match too.
+		check("cd src; grep -c 'return 1' Main.luau notes.md lib/Util.spec.luau; echo $?; grep -hc hi *.*; grep -c zz Main.luau notes.md; echo $?; cd ..",
+			"Main.luau:1\nnotes.md:0\nlib/Util.spec.luau:0\n0\n0\n1\nMain.luau:0\nnotes.md:0\n1")
+		check("grep -rc 'return 1' src | grep ':0$' | sort; echo 'return 1' | grep -c 'return 1' - src/notes.md; echo hi | grep -l hi - src/notes.md; grep -cl hi src/notes.md src/Main.luau",
+			"src/Main/Child.luau:0\nsrc/lib/Util.spec.luau:0\nsrc/notes.md:0\n(standard input):1\nsrc/notes.md:0\n(standard input)\nsrc/notes.md\nsrc/notes.md")
+		check("mkdir many 2>/dev/null; for i in $(seq 101); do echo q > many/$i.md; done; echo hit >> many/7.md; grep -rc hit many 2>&1; grep -rc hit many | wc -l; rm -r many 2>/dev/null",
+			"many/7.md:1\n… 100 files with 0 matches left out\n101")
 		check("grep -rn return src/Main | cat; find src/Main.luau -type f", "src/Main.luau:1:return 1\nsrc/Main/Child.luau:1:return 9\nsrc/Main.luau")
 		check("diff -rq old src; echo $?", "Files old/Main/Child.luau and src/Main/Child.luau differ\n1")
 		check("echo 'return 7' > src/Main.luau; diff -rq old/Main.luau src/Main.luau; diff -rq old/Main src/Main",

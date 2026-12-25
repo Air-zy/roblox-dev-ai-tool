@@ -3350,10 +3350,11 @@ HANDLERS.grep = function(self, argv, stdin)
 	end
 	-- -l and -L go by the per-file counts, as -c does: the hit list stops at
 	-- MAX_RESULTS lines, and one file can use those up.
+	local counts: { { path: string, n: number } } = (hits :: any).counts or {}
 	local withMatch: { [string]: boolean } = {}
 	local matching: { string } = {}
-	for _, entry in ipairs((hits :: any).counts or {}) do
-		if not withMatch[entry.path] then
+	for _, entry in ipairs(counts) do
+		if entry.n > 0 and not withMatch[entry.path] then
 			withMatch[entry.path] = true
 			matching[#matching + 1] = entry.path
 		end
@@ -3375,24 +3376,43 @@ HANDLERS.grep = function(self, argv, stdin)
 	end
 	if flags["-L"] then
 		-- Files WITHOUT a match, which cannot be read off the hit list, it only
-		-- knows about files that had one. The scope has to be walked again to
-		-- know what was searched and came back empty.
+		-- knows about files that had one.
 		local out: { string } = {}
-		for _, instPath in ipairs((hits :: any).searched or {}) do
-			if not withMatch[instPath] then out[#out + 1] = instPath end
+		for _, entry in ipairs(counts) do
+			if not withMatch[entry.path] then out[#out + 1] = entry.path end
 		end
 		return listed(out)
 	end
 
-	if #hits == 0 then
-		if flags["-c"] then
-			-- Found nothing AND the number that was asked for, so `unmatched` is set
-			-- by hand rather than through miss(): a miss's text is suppressed when
-			-- something is downstream, and `grep -c X . | sort -n` must still get
-			-- its zero. The one place where "nothing found" is legitimately data.
-			unmatched = true
-			return "0"
+	if flags["-c"] and not flags["-l"] and #counts > 0 then
+		-- Off the per-file counts, not off `matches`: the hit list has already
+		-- been truncated by MAX_RESULTS, so counting it answered "how many fit"
+		-- on the one command whose entire output is a number.
+		--
+		-- `unmatched` is set by hand rather than through miss(): a miss's text is
+		-- suppressed when something is downstream, and `grep -c X . | sort -n` must
+		-- still get its zeros.
+		unmatched = #matching == 0
+		-- grep prefixes the path when it was handed more than one input, so a
+		-- named script counts bare and a subtree counts per file. -h leaves the
+		-- path off and -H puts it on.
+		local perFile = not flags["-h"] and (flags["-H"] == true or not single)
+		-- A file without a match is `path:0`, except to a reader of a big place,
+		-- whose whole reply would be zeros.
+		local brief = #counts > MAX_LIST and not self.toFile
+		local out: { string } = {}
+		for _, entry in ipairs(counts) do
+			if entry.n > 0 or not brief then
+				out[#out + 1] = if perFile then string.format("%s:%d", entry.path, entry.n) else tostring(entry.n)
+			end
 		end
+		if #out < #counts then
+			note(string.format("… %d files with 0 matches left out", #counts - #out))
+		end
+		return table.concat(out, "\n")
+	end
+
+	if #hits == 0 then
 		-- The nudge that used to live here explained that grep matched literal
 		-- text and pointed at -E. Both halves are gone: plain grep is BRE now, so
 		-- a pattern that looks like a regex IS one, and there is nothing to
@@ -3413,32 +3433,6 @@ HANDLERS.grep = function(self, argv, stdin)
 		return miss("no matches")
 	end
 
-	if flags["-c"] then
-		-- Off the per-file counts, not off `matches`: the hit list has already
-		-- been truncated by MAX_RESULTS, so counting it answered "how many fit"
-		-- on the one command whose entire output is a number.
-		local counts: { { path: string, n: number } } = (hits :: any).counts or {}
-		-- grep prefixes the path when it was handed more than one input, so a
-		-- named script counts bare and a subtree counts per file — which is what
-		-- `grep -rc X dir | grep -v ":0"` is written against. -h forces the bare
-		-- total, -H forces the prefix, as everywhere else.
-		local perFile = not flags["-h"] and (flags["-H"] == true or not single)
-		if not perFile then
-			local total = 0
-			for _, entry in ipairs(counts) do
-				total += entry.n
-			end
-			return tostring(total)
-		end
-		-- Files with no match are left out rather than printed as `path:0`, which
-		-- is ripgrep's default and the only survivable one here: a place with a
-		-- few thousand scripts would spend the whole reply on zeros.
-		local out: { string } = {}
-		for _, entry in ipairs(counts) do
-			out[#out + 1] = string.format("%s:%d", entry.path, entry.n)
-		end
-		return table.concat(out, "\n")
-	end
 	if flags["-l"] then
 		return listed(matching)
 	end
@@ -7303,7 +7297,7 @@ local function selfTest(probe: any): (boolean, string?)
 	end
 	-- -c answers per file when the search covered more than one, which is the
 	-- shape `grep -rc X dir | grep -v ":0"` is written against and the reason a
-	-- bare total was wrong. -h forces the total back; one named script counts
+	-- bare total was wrong. -h leaves the paths off; one named script counts
 	-- bare because it was one input. All three go through the per-file counts,
 	-- never through the grouping the header check above pins — that separation is
 	-- still what this is here to catch.
@@ -7311,8 +7305,8 @@ local function selfTest(probe: any): (boolean, string?)
 		return false, string.format("grep -c over a container returned %q, want A.luau:2 and B.luau:1",
 			grepCount)
 	end
-	if grepTotal ~= "3" then
-		return false, "grep -hc returned " .. grepTotal .. ", want the bare total 3"
+	if grepTotal ~= "2\n1" then
+		return false, "grep -hc returned " .. grepTotal .. ", want a bare 2 and 1"
 	end
 	if grepOne ~= "2" then
 		return false, "grep -c on one named script returned " .. grepOne .. ", want a bare 2"

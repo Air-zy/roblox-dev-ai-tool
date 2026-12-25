@@ -417,7 +417,7 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 	-- Include the target: `grep foo Main.luau` means search Main, and walking
 	-- only descendants made that silently return "no matches". GetDescendants
 	-- hands back a fresh table, so prepending to it is safe.
-	local scope, from, searched = {}, {}, {}
+	local scope, from = {}, {}
 	for _, root in ipairs(roots) do
 		-- A script is a file, and what it holds is searched only as the folder it
 		-- also is: `grep -r x Main`. Otherwise those lines read as Main's own.
@@ -447,8 +447,8 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 				source = nil
 			end
 			if source then
-				local instPath = Fs.under(from[inst].typed, from[inst].inst, inst)
-				searched[#searched + 1] = instPath
+				local root = from[inst]
+				local instPath = if root.typed == "-" then "(standard input)" else Fs.under(root.typed, root.inst, inst)
 				-- The cap counts MATCHES, not emitted lines, and is applied before
 				-- the context window opens, otherwise `-C 5` would quietly return
 				-- six times the budget and evict the context that made the search
@@ -469,8 +469,8 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 				-- output cap and has no business changing a number.
 				local total = math.min(taken + refused, o.limit or math.huge)
 				skipped += total - taken
+				counts[#counts + 1] = { path = instPath, n = total }
 				if total > 0 then
-					counts[#counts + 1] = { path = instPath, n = total }
 					for _, hit in ipairs(hits) do
 						results[#results + 1] = {
 							path = instPath, line = hit.line, text = hit.text, match = hit.match, empty = hit.empty,
@@ -495,7 +495,6 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 		tagged.skipped = skipped
 	end
 	tagged.counts = counts
-	tagged.searched = searched
 	return results, nil
 end
 

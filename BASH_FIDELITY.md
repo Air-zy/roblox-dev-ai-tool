@@ -86,7 +86,7 @@ table is pinned by a test — see **Verification**.
 | Flag bundling | `-rn` is `-r -n`; a value letter ends its bundle (`-nA3` = `-n -A 3`). `head -20` and `-` stay operands. |
 | `head`/`tail` signs | `head -n -5` (all but last 5) and `tail -n +5` (from line 5) both carry the sign. `-c` is bytes. Multi-file `==> path <==` headers match coreutils. |
 | Pipeline status | The pipeline's status is the last stage's. `&&`/`\|\|` short-circuit. `!` inverts status only. |
-| grep exit semantics | "errored" and "found nothing" are separate. `grep X f \| wc -l` still runs `wc`; `grep X f \|\| echo miss` still fires; `grep -c X f` prints `0` and exits 1. |
+| grep exit semantics | "errored" and "found nothing" are separate. `grep X f \| wc -l` still runs `wc`; `grep X f \|\| echo miss` still fires; `grep -c X f` prints `0` and exits 1. Over more than 100 files a reader gets the counts above 0 and a note of how many were left out; a pipe, a `$( )` and a file get every one. |
 | `-m`/`-A`/`-B`/`-C` | `-m` caps matches before the context window opens; `-C` is both sides, `-A`/`-B` per side, last wins. `--` separators only appear between *context* groups. |
 | `cut` | LIST syntax (`1`, `1,3`, `2-`, `-3`, `2-4`), always file order with duplicates collapsed; TAB default delimiter; `-s`; empty fields are real fields. |
 | `test`/`[` | `]` required; `!` chains; `-eq` on a non-number is an error, not a false — as bash has it. |
@@ -224,6 +224,8 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `sed '2,4c X'` printed X once per line, so `sed -i` wrote duplicates | once, where the range ends |
 | `grep '2 ^ (n'`, `grep 'cost $5'` and the same in `sed` found nothing: `^` and `$` were anchors wherever they stood | in BRE they are text away from the edge of a pattern, a group or a branch |
 | `grep -oE 'fun\|function'` printed `fun`, and `sed`, `awk` and `[[ =~ ]]` took the first choice that fits too | the longest; `(a?)+` also matches where there is no `a` |
+| `grep -c x a b` left out the files without a match, so `grep -c x *.luau \| grep ':0$'` found none; `grep -hc` printed one total | `b:0`, a number for every file |
+| `grep x - b` labelled its input `-.luau` | `(standard input)` |
 | `grep -o -e foo -e foobar` printed both for one `foobar` | several patterns are one search |
 | `grep -o '[0-9]*'` printed an empty line for every place without a digit | the matches that have text |
 | `cat /dev/null`, `grep -n x f /dev/null` and `cat /dev/stdin` said there is no `dev` | both are read, by every command that reads files |
