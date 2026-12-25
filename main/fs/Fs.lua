@@ -726,7 +726,7 @@ end
 local FILE_EXTENSIONS: { [string]: boolean } = {}
 for extension in ([[
 	md markdown txt rst adoc json json5 jsonc jsonl toml yaml yml lock csv tsv xml html htm svg css scss
-	js mjs cjs jsx ts tsx py rb go rs c h cpp hpp cs java kt swift php sh bash bat ps1 sql graphql proto
+	js mjs cjs jsx ts tsx py rb go rs c h cpp hpp cs java kt swift php sh bash bat ps1 awk sed sql graphql proto
 	ini cfg conf env properties rbxlx rbxmx rbxl rbxm patch diff log out err tmp bak orig swp
 ]]):gmatch("%S+") do
 	FILE_EXTENSIONS[extension] = true

@@ -39,7 +39,7 @@ local KEYWORDS = {}
 for word in ("if then elif else fi for while until do done case esac in function { } ! [[ ]]"):gmatch("%S+") do KEYWORDS[word] = true end
 -- What bash runs from a file, for `type -t`. Everything else here is built in there too.
 local FILES = {}
-for word in ("awk basename bash cat chmod cp curl cut diff dirname du egrep fgrep file find git grep head ln ls mkdir mv rm rmdir sed seq sh shuf sort stat tail tee touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
+for word in ("awk basename bash cat chmod cmp column comm cp curl cut diff dirname du egrep fgrep file find git grep head ln ls md5sum mkdir mv nl paste rev rm rmdir sed seq sh sha1sum sha256sum shuf sort stat tac tail tee touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
 -- [[ ]]'s operators, by how their right side is read.
 local MATCHING = { ["="] = true, ["=="] = true, ["!="] = true }
 local ARITHMETIC = { ["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true }

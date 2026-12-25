@@ -469,6 +469,7 @@ end
 local NO_OWNER = "and an Instance has no owner — nothing in the DataModel records who made it"
 local NO_NUL = "separates output with NULs, and everything here is line-oriented text"
 local NO_LINKS = "follows symlinks, and nothing resolves through an ObjectValue — see `ln`"
+local NO_SUM_CHECK = "reads sums back from a file — compare two of them with `cmp` or `diff`"
 local NO_PROMPT = "prompts before acting, and there is nobody at a terminal to answer"
 local PARTIAL_TIME = "compares modification times, and this plugin only knows the ones it " ..
 	"has observed since it loaded — an unknown time would silently pick a side"
@@ -754,6 +755,33 @@ local SPECS: { [string]: FlagSpec } = {
 		bool = "adfFi", value = "LPI",
 		long = { ["--dirsfirst"] = "bool" },
 	},
+	cmp = {
+		bool = "s",
+		long = { ["--silent"] = "bool:-s", ["--quiet"] = "bool:-s" },
+		why = { ["-l"] = "lists every byte that differs — `diff` shows the lines" },
+	},
+	column = {
+		bool = "t", value = "os",
+		long = { ["--table"] = "bool:-t", ["--separator"] = "value:-s", ["--output-separator"] = "value:-o" },
+	},
+	comm = {
+		long = { ["--output-delimiter"] = "value", ["--check-order"] = "bool", ["--nocheck-order"] = "bool" },
+	},
+	md5sum = { why = { ["-c"] = NO_SUM_CHECK, ["--check"] = NO_SUM_CHECK } },
+	nl = {
+		value = "binsvw",
+		long = { ["--body-numbering"] = "value:-b", ["--number-width"] = "value:-w",
+			["--number-separator"] = "value:-s", ["--number-format"] = "value:-n",
+			["--starting-line-number"] = "value:-v", ["--line-increment"] = "value:-i" },
+	},
+	paste = {
+		bool = "s", value = "d",
+		long = { ["--serial"] = "bool:-s", ["--delimiters"] = "value:-d" },
+	},
+	rev = {},
+	sha1sum = { why = { ["-c"] = NO_SUM_CHECK, ["--check"] = NO_SUM_CHECK } },
+	sha256sum = { why = { ["-c"] = NO_SUM_CHECK, ["--check"] = NO_SUM_CHECK } },
+	tac = {},
 	uniq = {
 		bool = "cdDiu", value = "fsw",
 		long = { ["--count"] = "bool:-c", ["--repeated"] = "bool:-d",
@@ -3638,6 +3666,279 @@ HANDLERS.uniq = function(self, argv, stdin)
 		end
 	end
 	return endLines(out)
+end
+
+-- The lines backwards. A last line with no newline has none in front either, so
+-- it runs into the next one, as it does there.
+HANDLERS.tac = function(self, argv, stdin)
+	local _, _, operands = parse(argv)
+	local files, inputErr = inputs(self, operands, stdin, "tac")
+	if not files then return fail("tac", inputErr) end
+	local out: { string } = {}
+	for _, file in ipairs(files) do
+		local lines = splitLines(file.text)
+		for index = #lines, 1, -1 do
+			out[#out + 1] = lines[index]
+			if index < #lines or file.text:sub(-1) == "\n" then out[#out + 1] = "\n" end
+		end
+	end
+	rawOutput = true
+	return table.concat(out)
+end
+
+HANDLERS.rev = function(self, argv, stdin)
+	local _, _, operands = parse(argv)
+	local files, inputErr = inputs(self, operands, stdin, "rev")
+	if not files then return fail("rev", inputErr) end
+	local out: { string } = {}
+	for _, file in ipairs(files) do
+		for _, line in ipairs(splitLines(file.text)) do
+			-- Whole characters, unless the line is not UTF-8.
+			if utf8.len(line) then
+				local characters = {}
+				for _, code in utf8.codes(line) do table.insert(characters, 1, utf8.char(code)) end
+				out[#out + 1] = table.concat(characters)
+			else
+				out[#out + 1] = line:reverse()
+			end
+		end
+	end
+	return endLines(out)
+end
+
+HANDLERS.nl = function(self, argv, stdin)
+	local _, values, operands = parse(argv)
+	local style, format = valueOf(values, "-b") or "t", valueOf(values, "-n") or "rn"
+	local width, number, step = 6, 1, 1
+	for flag, text in pairs({ ["-w"] = valueOf(values, "-w"), ["-v"] = valueOf(values, "-v"), ["-i"] = valueOf(values, "-i") }) do
+		local count = text:match("^%-?%d+$") and tonumber(text)
+		if not count or flag == "-w" and count < 1 then
+			return fail("nl", string.format("%s takes a number — got %q", flag, text))
+		end
+		if flag == "-w" then width = count elseif flag == "-v" then number = count else step = count end
+	end
+	if style ~= "a" and style ~= "t" and style ~= "n" then
+		return fail("nl", string.format("-b takes a (every line), t (lines that are not empty) or n (none) — got %q", style))
+	end
+	local pattern = ({ ln = "%-" .. width .. "d", rn = "%" .. width .. "d", rz = "%0" .. width .. "d" })[format]
+	if not pattern then return fail("nl", string.format("-n takes ln, rn or rz — got %q", format)) end
+	local files, inputErr = inputs(self, operands, stdin, "nl")
+	if not files then return fail("nl", inputErr) end
+	local separator = valueOf(values, "-s") or "\t"
+	local blank = (" "):rep(width + #separator)
+	local out: { string } = {}
+	for _, file in ipairs(files) do
+		for _, line in ipairs(splitLines(file.text)) do
+			if style == "a" or style == "t" and line ~= "" then
+				out[#out + 1] = string.format(pattern, number) .. separator .. line
+				number += step
+			else
+				out[#out + 1] = blank .. line
+			end
+		end
+	end
+	return endLines(out)
+end
+
+HANDLERS.paste = function(self, argv, stdin)
+	local flags, values, operands = parse(argv)
+	local delimiters: { string } = {}
+	local list, at = valueOf(values, "-d") or "\t", 1
+	while at <= #list do
+		local one = list:match("^\\.", at) or list:match("^[%z\1-\127\194-\244][\128-\191]*", at) or list:sub(at, at)
+		delimiters[#delimiters + 1] = ({ ["\\t"] = "\t", ["\\n"] = "\n", ["\\0"] = "", ["\\\\"] = "\\" })[one] or one:gsub("^\\", "")
+		at += #one
+	end
+	if #delimiters == 0 then delimiters[1] = "" end
+	local function joined(cells: { string }): string
+		local out = { cells[1] }
+		for index = 2, #cells do
+			out[#out + 1] = delimiters[(index - 2) % #delimiters + 1]
+			out[#out + 1] = cells[index]
+		end
+		return table.concat(out)
+	end
+
+	local files, inputErr = inputs(self, operands, stdin, if flags["-s"] then "paste" else nil)
+	if not files then return fail("paste", inputErr) end
+	-- `paste - - -` takes turns at one input, so every `-` shares its place in it.
+	local piped: any = nil
+	local readers: { any } = {}
+	for index, file in ipairs(files) do
+		local reader = file.path == "-" and piped or { lines = splitLines(file.text), at = 1 }
+		if file.path == "-" then piped = reader end
+		readers[index] = reader
+	end
+	local out: { string } = {}
+	if flags["-s"] then
+		for _, reader in ipairs(readers) do
+			out[#out + 1] = joined(table.move(reader.lines, reader.at, #reader.lines, 1, {})) or ""
+			reader.at = #reader.lines + 1
+		end
+		return endLines(out)
+	end
+	while true do
+		local cells: { string } = {}
+		local any = false
+		for index, reader in ipairs(readers) do
+			local line = reader.lines[reader.at]
+			if line then
+				any = true
+				reader.at += 1
+			end
+			cells[index] = line or ""
+		end
+		if not any then return endLines(out) end
+		out[#out + 1] = joined(cells)
+	end
+end
+
+HANDLERS.comm = function(self, argv, stdin)
+	local flags, values, words = parse(argv)
+	-- `-12` reads as a number everywhere else, and is two flags here.
+	local operands: { string } = {}
+	for _, word in ipairs(words) do
+		if word:match("^%-[123]+$") then
+			for digit in word:gmatch("%d") do flags["-" .. digit] = true end
+		else
+			operands[#operands + 1] = word
+		end
+	end
+	if #operands ~= 2 then return fail("comm", "takes two files, sorted: comm FILE1 FILE2") end
+	local files, inputErr = inputs(self, operands, stdin)
+	if not files then return fail("comm", inputErr) end
+	local left, right = splitLines(files[1].text), splitLines(files[2].text)
+	local delimiter = valueOf(values, "--output-delimiter") or "\t"
+	local lead = { "", flags["-1"] and "" or delimiter }
+	lead[3] = lead[2] .. (flags["-2"] and "" or delimiter)
+
+	-- It says so when a file turns out not to be sorted, but only once a line has
+	-- had no partner: two equal files are fine in any order.
+	local unpaired, told = false, {}
+	local function inOrder(which: number, lines: { string }, index: number)
+		if told[which] or index < 2 or not lines[index] or flags["--nocheck-order"]
+			or not (unpaired or flags["--check-order"]) or lines[index - 1] <= lines[index] then return end
+		told[which] = true
+		complain("comm", string.format("file %d is not in sorted order", which))
+	end
+	local out: { string } = {}
+	local i, j = 1, 1
+	while left[i] or right[j] do
+		local a, b = left[i], right[j]
+		local column = if not b or a and a < b then 1 elseif not a or b < a then 2 else 3
+		if column ~= 3 then unpaired = true end
+		if not flags["-" .. column] then out[#out + 1] = lead[column] .. (a and column ~= 2 and a or b) end
+		if column ~= 2 then
+			i += 1
+			inOrder(1, left, math.min(i, #left))
+		end
+		if column ~= 1 then
+			j += 1
+			inOrder(2, right, math.min(j, #right))
+		end
+	end
+	if told[1] or told[2] then
+		complain("comm", "input is not in sorted order")
+		exitStatus = 1
+	end
+	return endLines(out)
+end
+
+-- Only -t. Without it column fills a terminal's width, and there is no terminal.
+HANDLERS.column = function(self, argv, stdin)
+	local flags, values, operands = parse(argv)
+	if not flags["-t"] then return fail("column", "only -t, which lines up a table, is supported") end
+	local files, inputErr = inputs(self, operands, stdin, "column")
+	if not files then return fail("column", inputErr) end
+	local separators, between = valueOf(values, "-s"), valueOf(values, "-o") or "  "
+	local rows: { { string } } = {}
+	local widths: { number } = {}
+	for _, file in ipairs(files) do
+		for _, line in ipairs(splitLines(file.text)) do
+			local cells: { string } = {}
+			if not separators then
+				for cell in line:gmatch("%S+") do cells[#cells + 1] = cell end
+			elseif line:find("%S") then
+				local from = 1
+				for index = 1, #line do
+					if separators:find(line:sub(index, index), 1, true) then
+						cells[#cells + 1] = line:sub(from, index - 1)
+						from = index + 1
+					end
+				end
+				cells[#cells + 1] = line:sub(from)
+			end
+			for index, cell in ipairs(cells) do
+				widths[index] = math.max(widths[index] or 0, utf8.len(cell) or #cell)
+			end
+			if #cells > 0 then rows[#rows + 1] = cells end
+		end
+	end
+	local out: { string } = {}
+	for _, cells in ipairs(rows) do
+		local padded: { string } = {}
+		for index = 1, #widths do
+			local cell = cells[index] or ""
+			padded[index] = index == #widths and cell or cell .. (" "):rep(widths[index] - (utf8.len(cell) or #cell))
+		end
+		out[#out + 1] = table.concat(padded, between)
+	end
+	return endLines(out)
+end
+
+HANDLERS.cmp = function(self, argv, stdin)
+	local flags, _, operands = parse(argv)
+	if #operands == 0 or #operands > 2 then return fail("cmp", "takes two files: cmp FILE1 FILE2") end
+	local files, inputErr = inputs(self, operands, stdin)
+	if files and not operands[2] then
+		operands[2] = "-"
+		files[2] = { text = stdin or "" }
+		self.stdinRead = true
+	end
+	if not files then
+		exitStatus = 2
+		return if flags["-s"] then "" else fail("cmp", inputErr)
+	end
+	local a, b = files[1].text, files[2].text
+	if a == b then return "" end
+	exitStatus = 1
+	if flags["-s"] then return "" end
+	-- The first byte that differs, by halves: comparing one at a time is slow here.
+	local same, differs = 0, math.min(#a, #b) + 1
+	while differs - same > 1 do
+		local middle = (same + differs) // 2
+		if a:sub(same + 1, middle) == b:sub(same + 1, middle) then same = middle else differs = middle end
+	end
+	local line = select(2, a:sub(1, same):gsub("\n", ""))
+	if same < math.min(#a, #b) then
+		return string.format("%s %s differ: byte %d, line %d", operands[1], operands[2], differs, line + 1)
+	end
+	local short = #a < #b and operands[1] or operands[2]
+	if same == 0 then
+		complain("cmp", string.format("EOF on %s which is empty", short))
+	else
+		local whole = a:sub(same, same) == "\n"
+		complain("cmp", string.format("EOF on %s after byte %d, %s %d", short, same, whole and "line" or "in line", whole and line or line + 1))
+	end
+	exitStatus = 1
+	return ""
+end
+
+for name, algorithm in pairs({ md5sum = "Md5", sha1sum = "Sha1", sha256sum = "Sha256" }) do
+	HANDLERS[name] = function(self, argv, stdin)
+		local _, _, operands = parse(argv)
+		local files, inputErr = inputs(self, operands, stdin, name)
+		if not files then return fail(name, inputErr) end
+		local out: { string } = {}
+		for _, file in ipairs(files) do
+			local ok, digest = pcall(function(): string
+				return (game:GetService("EncodingService") :: any):ComputeStringHash(file.text, (Enum :: any).HashAlgorithm[algorithm])
+			end)
+			if not ok then return fail(name, "this Studio cannot compute one: " .. tostring(digest)) end
+			out[#out + 1] = digest:gsub(".", function(byte) return string.format("%02x", byte:byte()) end) .. "  " .. (file.path or "-")
+		end
+		return endLines(out)
+	end
 end
 
 HANDLERS.mkdir = function(self, argv)

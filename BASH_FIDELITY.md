@@ -35,13 +35,15 @@ design spliced `$(...)` into the raw text *before* tokenizing, which is why it
 had to refuse any substitution output containing `; | & ' " \` — that whole
 class of refusal is gone with the design that caused it.
 
-**59 commands**, from `help`:
+**81 commands**, from `help`:
 
 ```
-: [ awk basename break cat cd chmod command continue cp curl cut diff dirname
-du echo egrep eval exit export false fgrep file find git grep head help ln
-local ls mkdir mv printf pwd read return rm rmdir sed seq set shift shuf sort
-stat tail test touch tr tree true uniq unset wc wget which whoami
+: [ awk basename bash break cat cd chmod cmp column comm command continue cp
+curl cut declare diff dirname du echo egrep eval exit export false fgrep
+file find git grep head help let ln local ls mapfile md5sum mkdir mv nl
+paste printf pwd read readarray readonly return rev rm rmdir sed seq set sh
+sha1sum sha256sum shift shopt shuf sort stat tac tail tee test touch tr tree
+true type typeset uniq unset wc wget which whoami xargs
 ```
 
 Not a filesystem underneath — a DataModel. A "file" is a `LuaSourceContainer`
@@ -95,6 +97,10 @@ table is pinned by a test — see **Verification**.
 | `tee` | `-a`; `/dev/stdout` and `/dev/stderr` as targets, here and after `>`. |
 | `bash` / `sh` | `-c 'commands' name args`, a script by path, or piped commands, with `-e -u -o pipefail`. A shell of its own: exported variables go in, nothing comes out. |
 | NUL-ended names | `find -print0`, `grep -lZ`, `sort -z`, `xargs -0`, `read -d ''`, `tr '\0' '\n'`. |
+| `tac` `rev` `nl` `paste` `comm` | `nl` with `-b a\|t\|n -n -w -s -v -i`; `paste` with `-d` and `-s`, and `paste - - -`; `comm` with `-1 -2 -3`, `--output-delimiter` and its complaint about files that are not sorted. Their other flags are refused by name. |
+| `column` | `-t`, with `-s` and `-o`. Without `-t` it fills a terminal's width, and there is none. |
+| `cmp` | `-s`, and where the first difference is. |
+| `md5sum` `sha1sum` `sha256sum` | The engine's own hashes. `-c` is refused. |
 | `shuf` | Lines of a file or stdin, `-e` operands, or an `-i LO-HI` range, uniformly permuted; `-n` draws only the slots it prints, so `shuf -i 1-1000000 -n 1` is one draw. `-r`, `-o` and `-z` are not taken. |
 | Catastrophic backtracking | 200k step budget per line, and the refusal *names the pattern shape*. Without it Studio freezes — Luau cannot preempt a running chunk. |
 
@@ -725,7 +731,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 241 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 245 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

@@ -619,6 +619,18 @@ function Regression.run(Terminal, Shell)
 		contains("cat big.txt | wc -l > n.txt; cat n.txt", "1200")
 		term:shell("rm big.txt copy.txt n.txt")
 
+		-- cmp's answers, and the two filters the test machine has no original of.
+		file("one.txt", "a\nb\nc\n")
+		file("two.txt", "a\nbx\nc\n")
+		check("cmp one.txt two.txt; echo $?; cmp one.txt one.txt; echo $?; cat two.txt | cmp one.txt; echo $?",
+			"one.txt two.txt differ: byte 4, line 2\n1\n0\none.txt - differ: byte 4, line 2\n1")
+		check("cmp one.txt <(printf 'a\\nb') 2>/dev/null; echo $?; cmp -s one.txt nothere; echo $?", "1\n2")
+		check("printf 'abc\\n\\ndé f\\n' | rev", "cba\n\nf éd")
+		if pcall(game.GetService, game, "EncodingService") then
+			check("printf abc | md5sum; md5sum one.txt | cut -c33-", "900150983cd24fb0d6963f7d28e17f72  -\n  one.txt")
+		end
+		term:shell("rm one.txt two.txt")
+
 		-- The same for find, ls and grep, whose cap is 100 rows, and for what find
 		-- does to its results. A note says what a plain read left out.
 		term:shell("mkdir -p many; cd many")
