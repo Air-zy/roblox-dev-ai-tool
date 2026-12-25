@@ -659,6 +659,21 @@ function Regression.run(Terminal, Shell)
 			"K.luau.old\nK.md\nK.old.luau\n./K.old.luau")
 		check("command -v run; echo $?; command -v cat run", "1\ncat")
 
+		-- (( )) is arithmetic: its > used to be a redirect, to a new script named 5.
+		term:shell("mkdir -p arith; cd arith")
+		check("n=6; ((n > 5)) && echo big; if ((n >> 1 > 2)); then echo yes; fi; for ((i = 0; i < 2; i++)); do echo $i; done; ls | wc -l",
+			"big\nyes\n0\n1\n0")
+		check("touch b.luau 'a c.luau' n.md 2>/dev/null; f=(*.luau); echo ${#f[@]} ${f[0]%.luau}; for x in \"${f[@]}\"; do echo 'return 1' > \"$x\"; done; wc -l \"${f[@]}\" | tail -n 1",
+			"2 a c\n 2 total")
+		check("mapfile -t f < <(find . -name '*.luau' | sort); printf '<%s>' \"${f[@]}\"; echo; rm \"${f[@]}\" 2>/dev/null; ls", "<./a c.luau><./b.luau>\nn.md")
+		contains("declare -A m; m[k]=v; echo reached", "declare: -A is not supported, so nothing after it ran")
+		check("declare -p f; unset f; cd ..; rm -r arith 2>/dev/null; echo ${#f[@]}", "declare -a f=([0]=\"./a c.luau\" [1]=\"./b.luau\")\n0")
+
+		-- An error in the middle of a line leaves what was printed before it.
+		check("echo a; echo $((1/0)); echo b", "a\nbash: arithmetic: division by zero")
+		contains("echo first; for i in {1..6000}; do echo $i; done; echo last", "first\n1\n2\n")
+		contains("echo first; for i in {1..6000}; do echo $i; done; echo last", "budget exceeded")
+
 		-- tree's filters are the whole name, `a|b` is two, and -P keeps the way there.
 		term:shell("mkdir -p t/Test t/sub/deep; touch t/sub/TestRunner.luau t/sub/deep/Inner.luau t/Main.luau")
 		contains("tree -I Test t", "TestRunner")

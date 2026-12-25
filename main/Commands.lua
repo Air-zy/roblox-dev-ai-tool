@@ -53,7 +53,9 @@ end
 -- line it was given, and shell mode prints its own; doing it in both places is
 -- how `/sh ls` came to show up twice.
 function Commands.runShell(line: string)
-	for out in term:shell(line):gmatch("[^\n]+") do
+	local text = term:shell(line)
+	if text == "" then return end
+	for out in (text:gsub("\n$", "") .. "\n"):gmatch("([^\n]*)\n") do
 		Console.appendLine(out, "info")
 	end
 end

@@ -110,6 +110,45 @@ function scanWord(text: string, start: number, regex: boolean?): number
 	return i
 end
 
+-- What an assignment word assigns: its name, the subscript in name[subscript]=,
+-- whether it is +=, and the value as written. Nil for any other word.
+function Syntax.assignment(raw: string): (string?, string?, boolean?, string?)
+	local name, rest = raw:match("^([%a_][%w_]*)(.*)$")
+	if not name then return nil end
+	local subscript = rest:match("^%b[]")
+	if subscript then rest = rest:sub(#subscript + 1) end
+	local plus, value = rest:match("^(%+?)=(.*)$")
+	if not plus then return nil end
+	return name, subscript and subscript:sub(2, -2), plus == "+", value
+end
+
+-- The words of a=( ... ), from just past the parenthesis, and where it ends. A
+-- newline is only a space in here, and a comment may hold a quote.
+local function arrayItems(text: string, at: number): ({ any }, number)
+	local items, i = {}, at
+	while true do
+		local c = text:sub(i, i)
+		if c == "" then bad("unclosed `(`")
+		elseif c == ")" then return items, i + 1
+		elseif c == "#" then i = text:find("\n", i, true) or (#text + 1)
+		elseif c:match("%s") then i += 1
+		elseif text:sub(i, i + 1) == "\\\n" then i += 2
+		else
+			local finish = scanWord(text, i)
+			if finish == i then bad("unexpected `" .. c .. "` in an array") end
+			items[#items + 1] = { raw = text:sub(i, finish - 1) }
+			i = finish
+		end
+	end
+end
+
+-- The inside of (( ... )) and where it ends, or nil when these are two subshells.
+local function arithmeticEnd(text: string, at: number): (string?, number?)
+	local ok, inner = pcall(substitutionEnd, text, at + 2, ")", 1)
+	if not ok or text:sub(inner, inner) ~= ")" then return nil end
+	return text:sub(at + 2, inner - 2), inner + 1
+end
+
 function Syntax.lex(text: string): { any }
 	if #text > 1000000 then bad("shell input exceeds 1000000 bytes") end
 	text = text:gsub("\r\n", "\n")
@@ -151,13 +190,23 @@ function Syntax.lex(text: string): { any }
 					or tail:match("^([;|&()])")
 			end
 			local token
-			if op then
+			local expression, past = nil, nil
+			if op == "(" and not conditional and tail:sub(2, 2) == "(" then expression, past = arithmeticEnd(text, i) end
+			if expression then
+				-- Whole, so the > in ((n > 5)) is not a redirect.
+				token = { raw = "((", op = true, arithmetic = expression }
+				i = past :: number
+			elseif op then
 				token = { raw = op, op = true }
 				i += #op
 			else
-				local finish = scanWord(text, i, regex)
+				local array = not conditional and tail:match("^[%a_][%w_]*%+?=%(")
+				local element = not conditional and tail:match("^[%a_][%w_]*%b[]%+?=")
+				local items, finish = nil, nil
+				if array then items, finish = arrayItems(text, i + #array)
+				else finish = scanWord(text, i + (element and #element or 0), regex) end
 				local raw = text:sub(i, finish - 1)
-				token = { raw = raw, quoted = raw:find("['\"\\]") ~= nil }
+				token = { raw = raw, quoted = raw:find("['\"\\]") ~= nil, items = items }
 				if raw == "[[" then conditional = true elseif raw == "]]" then conditional = false end
 				i = finish
 			end
@@ -192,6 +241,9 @@ local BINARY = { ["="] = true, ["=="] = true, ["!="] = true, ["=~"] = true, ["<"
 	["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true,
 	["-nt"] = true, ["-ot"] = true, ["-ef"] = true }
 
+-- The commands whose operands are assignments.
+Syntax.DECLARES = { export = true, ["local"] = true, declare = true, typeset = true }
+
 function Syntax.parse(text: string): any
 	local tokens, at, depth = Syntax.lex(text), 1, 0
 	local parseList, parseCommand
@@ -206,9 +258,10 @@ function Syntax.parse(text: string): any
 	local function newlines()
 		while tokens[at] and tokens[at].newline do at += 1 end
 	end
-	local function word(): any
+	local function word(arrays: boolean?): any
 		local token = tokens[at]
 		if not token or token.op then bad("expected a word") end
+		if token.items and not arrays then bad("unexpected `(`") end
 		at += 1
 		return token
 	end
@@ -280,6 +333,16 @@ function Syntax.parse(text: string): any
 			if is("else") then at += 1; node.otherwise = nonempty(parseList({ ["fi"] = true }), "else body") end
 			if not is("fi") then bad("if: missing `fi`") end
 			expect("fi")
+		elseif tokens[at] and tokens[at].arithmetic then
+			node.kind, node.source = "arithmetic", tokens[at].arithmetic; at += 1
+		elseif is("for") and tokens[at + 1] and tokens[at + 1].arithmetic then
+			at += 1; node.kind = "count"
+			node.steps = tokens[at].arithmetic:split(";"); at += 1
+			if #node.steps ~= 3 then bad("for ((: expected three expressions with `;` between them") end
+			while is(";") do at += 1 end
+			expect("do"); node.body = nonempty(parseList({ ["done"] = true }), "for body")
+			if not is("done") then bad("for: missing `done`") end
+			expect("done")
 		elseif is("for") then
 			node.kind = "for"; at += 1; node.name = word().raw
 			if not node.name:match("^[%a_][%w_]*$") then bad("for: invalid variable name") end
@@ -330,10 +393,14 @@ function Syntax.parse(text: string): any
 		else
 			local first = tokens[at]
 			if first and closing[first.raw] and not first.quoted then bad("unexpected `" .. first.raw .. "`") end
+			-- An array can be assigned while nothing but assignments has come before.
+			local arrays = true
 			while tokens[at] do
 				if redirects(node.redirects) then continue end
 				if tokens[at].op then break end
-				node.words[#node.words + 1] = word()
+				local token = word(arrays or Syntax.DECLARES[node.words[1].raw] == true)
+				arrays = arrays and Syntax.assignment(token.raw) ~= nil
+				node.words[#node.words + 1] = token
 			end
 			if #node.words == 0 and #node.redirects == 0 then bad("expected a command") end
 		end

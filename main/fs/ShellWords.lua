@@ -10,14 +10,52 @@ local function bad(message: string): never error(message, 0) end
 -- into an exit, so output already printed survives and a subshell dies alone.
 local function fatal(message: string): never error({ fatal = message }, 0) end
 
+-- Element 0 of an array is the variable of the same name, as `$a` has it, so
+-- `scope.arrays` holds only the rest and whatever knows variables knows both. A
+-- table in there is replaced, never changed: a subshell shares it.
+function Words.elements(scope: any, name: string): ({ number }, { string })
+	local rest = scope.arrays[name] or {}
+	local indices, values = {}, {}
+	if scope.vars[name] ~= nil then indices[1] = 0 end
+	for index in pairs(rest) do indices[#indices + 1] = index end
+	table.sort(indices)
+	for at, index in ipairs(indices) do values[at] = index == 0 and scope.vars[name] or rest[index] end
+	return indices, values
+end
+
+-- A negative index counts back from the end. Nil when it goes past the start.
+function Words.index(scope: any, name: string, index: number): number?
+	if index < 0 then
+		local indices = Words.elements(scope, name)
+		index += (indices[#indices] or -1) + 1
+	end
+	return index >= 0 and index or nil
+end
+
+function Words.element(scope: any, name: string, index: number): string?
+	local at = Words.index(scope, name, index)
+	if not at or at == 0 then return at and scope.vars[name] end
+	return scope.arrays[name] and scope.arrays[name][at]
+end
+
+function Words.store(scope: any, name: string, index: number, value: string?)
+	local at = Words.index(scope, name, index)
+	if not at then fatal(name .. "[" .. index .. "]: bad array subscript") end
+	if at == 0 then scope.vars[name] = value; return end
+	local rest = table.clone(scope.arrays[name] or {})
+	rest[at :: number] = value
+	scope.arrays[name] = rest
+end
+
 -- Integer arithmetic, parsed rather than executed as Luau. Shell arithmetic has
 -- its own precedence, integer division, and short circuit operators.
-function Words.arithmetic(source: string, variables: { [string]: string }, nesting: number?, strict: boolean?): number
+function Words.arithmetic(source: string, scope: any, nesting: number?, strict: boolean?): number
 	local depth = nesting or 0
 	-- An unset name is 0, or an error under `set -u`.
-	local function read(name: string): number
-		if strict and variables[name] == nil then fatal(name .. ": unbound variable") end
-		return Words.arithmetic(variables[name] or "0", variables, depth + 1, strict)
+	local function read(name: string, index: number): number
+		local value = Words.element(scope, name, index)
+		if strict and value == nil then fatal(name .. ": unbound variable") end
+		return Words.arithmetic(value or "0", scope, depth + 1, strict)
 	end
 	if depth > 32 or #source > 10000 then bad("arithmetic expression is too large or recursive") end
 	local tokens, i = {}, 1
@@ -34,7 +72,7 @@ function Words.arithmetic(source: string, variables: { [string]: string }, nesti
 			or tail:match("^([%+%-%*/%%&|^]=)")
 			or tail:match("^([<>=!]=)")
 			or tail:match("^([<>][<>])") or tail:match("^(&&)") or tail:match("^(||)")
-			or tail:match("^(%*%*)") or tail:match("^([()+*/%%<>&|^!~?:%-=])")
+			or tail:match("^(%*%*)") or tail:match("^([()+*/%%<>&|^!~?:%-=,%[%]])")
 		if not token then bad("unsupported arithmetic near " .. tail:sub(1, 20)) end
 		tokens[#tokens + 1] = token; i += #token
 	end
@@ -46,36 +84,48 @@ function Words.arithmetic(source: string, variables: { [string]: string }, nesti
 		["%="] = true, ["<<="] = true, [">>="] = true, ["&="] = true, ["|="] = true,
 		["^="] = true, ["**="] = true }
 	local at, parse = 1, nil
-	local function name(node: any, what: string): string
+	local function variable(node: any, what: string): any
 		if not node or not node.value or not node.value:match("^[%a_][%w_]*$") then
 			bad("arithmetic: " .. what .. " needs a variable")
 		end
-		return node.value
+		return node
+	end
+	-- One expression, or several with commas between them, for the last one's value.
+	local function sequence(level: number): any
+		local left = parse(0, level)
+		while tokens[at] == "," do at += 1; left = { op = ",", lhs = left, rhs = parse(0, level) } end
+		return left
 	end
 	function parse(minimum: number, level: number): any
 		if level > 64 then bad("arithmetic nested more than 64 deep") end
 		local token = tokens[at]; at += 1
 		local left
 		if token == "(" then
-			left = parse(0, level + 1)
+			left = sequence(level + 1)
 			if tokens[at] ~= ")" then bad("arithmetic: missing )") end
 			at += 1
 		elseif token == "++" or token == "--" then
 			-- Pre-increment yields the NEW value. Read as two unary signs this was
 			-- the old value, unchanged, with no error to say so.
-			left = { step = token, pre = true, name = name(parse(12, level + 1), token) }
+			left = { step = token, pre = true, target = variable(parse(12, level + 1), token) }
 		elseif token == "+" or token == "-" or token == "!" or token == "~" then
 			left = { unary = token, rhs = parse(12, level + 1) }
-		elseif token and token:match("^[%w_]+$") then left = { value = token }
+		elseif token and token:match("^[%w_]+$") then
+			left = { value = token }
+			if tokens[at] == "[" and token:match("^[%a_]") then
+				at += 1; left.index = sequence(level + 1)
+				if tokens[at] ~= "]" then bad("arithmetic: missing ]") end
+				at += 1
+			end
 		else bad("arithmetic: expected a number or variable") end
 		-- Post-increment yields the old value and binds tighter than any operator.
 		while tokens[at] == "++" or tokens[at] == "--" do
-			left = { step = tokens[at], pre = false, name = name(left, tokens[at]) }; at += 1
+			left = { step = tokens[at], pre = false, target = variable(left, tokens[at]) }; at += 1
 		end
 		-- Assignment is right-associative and lower than everything but `?:`.
 		if minimum == 0 and tokens[at] and ASSIGN[tokens[at]] then
 			local op = tokens[at]; at += 1
-			return { assign = op, name = name(left, op), rhs = parse(0, level + 1) }
+			return { assign = op, target = variable(left, op), rhs = parse(0, level + 1) }
 		end
 		while tokens[at] do
 			local op = tokens[at]
@@ -92,7 +142,7 @@ function Words.arithmetic(source: string, variables: { [string]: string }, nesti
 		return left
 	end
 	if #tokens == 0 then return 0 end
-	local root = parse(0, 0)
+	local root = sequence(0)
 	if tokens[at] then bad("unsupported arithmetic operator " .. tokens[at]) end
 	local function integer(value: number): number
 		if value ~= value or math.abs(value) > 9007199254740991 or value % 1 ~= 0 then
@@ -109,25 +159,27 @@ function Words.arithmetic(source: string, variables: { [string]: string }, nesti
 		return integer(high * 4294967296 + fn(a % 4294967296, b % 4294967296))
 	end
 	local function eval(node: any): number
+		local target = node.target
+		local index = target and target.index and eval(target.index) or 0
 		if node.step then
-			local before = read(node.name)
+			local before = read(target.value, index)
 			local after = integer(node.step == "++" and before + 1 or before - 1)
-			variables[node.name] = tostring(after)
+			Words.store(scope, target.value, index, tostring(after))
 			return node.pre and after or before
 		end
 		if node.assign then
 			local value = eval(node.rhs)
 			if node.assign ~= "=" then
-				local current = read(node.name)
+				local current = read(target.value, index)
 				value = eval({ op = node.assign:sub(1, -2), lhs = { literal = current }, rhs = { literal = value } })
 			end
-			variables[node.name] = tostring(value)
+			Words.store(scope, target.value, index, tostring(value))
 			return value
 		end
 		if node.literal then return node.literal end
 		if node.value then
 			local value = node.value
-			if value:match("^[%a_]") then return read(value) end
+			if value:match("^[%a_]") then return read(value, node.index and eval(node.index) or 0) end
 			local n = value:match("^0[0-9]+$") and tonumber(value, 8) or tonumber(value)
 			if value:match("^0[0-9]+$") and value:find("[89]") then bad("invalid octal number " .. value) end
 			if not n then bad("invalid number " .. value) end
@@ -143,6 +195,7 @@ function Words.arithmetic(source: string, variables: { [string]: string }, nesti
 		if op == "&&" and a == 0 then return 0 end
 		if op == "||" and a ~= 0 then return 1 end
 		local b = eval(node.rhs)
+		if op == "," then return b end
 		if op == "&&" or op == "||" then return b ~= 0 and 1 or 0 end
 		if op == "==" then return a == b and 1 or 0 elseif op == "!=" then return a ~= b and 1 or 0
 		elseif op == "<" then return a < b and 1 or 0 elseif op == "<=" then return a <= b and 1 or 0
@@ -508,27 +561,24 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 				end
 			end
 		end
-		-- BASH_REMATCH, the one array: [[ =~ ]] fills it and nothing else can.
-		local matches = context.matches or {}
 		-- As one string, $@ is joined by spaces and $* by the first IFS character.
 		local function joined(list: { string }, name: string): string
 			return table.concat(list, name == "*" and (context.vars.IFS or " "):sub(1, 1) or " ")
 		end
-		local function parameter(name: string): string?
+		local function parameter(name: string, index: number?): string?
+			if index then return Words.element(context, name, index) end
 			if name == "?" then return tostring(context.status()) end
 			if name == "#" then return tostring(#context.args) end
 			if name == "0" then return context.name or "bash" end
 			if name:match("^%d+$") then return context.args[tonumber(name)] end
 			if name == "@" or name == "*" then return joined(context.args, name) end
-			local index = name == "BASH_REMATCH" and 0 or tonumber(name:match("^BASH_REMATCH%[(.*)%]$"))
-			if index then return matches[index < 0 and #matches + index + 1 or index + 1] end
 			return context.vars[name]
 		end
 		-- Every read but ${x-d} and its kin, which exist to ask about an unset name.
-		local function required(name: string): string
-			local value = parameter(name)
+		local function required(name: string, index: number?): string
+			local value = parameter(name, index)
 			if value == nil and context.nounset then
-				fatal((name:match("^%d") and "$" or "") .. name .. ": unbound variable")
+				fatal((name:match("^%d") and "$" or "") .. name .. (index and "[" .. index .. "]" or "") .. ": unbound variable")
 			end
 			return value or ""
 		end
@@ -536,7 +586,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 			return table.concat(Words.expand(source, context, as, depth + 1))
 		end
 		local function number(source: string): number
-			return Words.arithmetic(nested(source, "assignment"), context.vars, 0, context.nounset)
+			return Words.arithmetic(nested(source, "assignment"), context, 0, context.nounset)
 		end
 		-- The word of ${x:-word} is read in place of the expansion, so its quotes and
 		-- its "$@" make words as they do outside one. `outer` is what to go back to.
@@ -588,23 +638,36 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 					after = Syntax.substitutionEnd(variant, i + 2, "}", 1)
 					local expression = variant:sub(i + 2, after - 2)
 					local counted = expression:match("^#([%a_][%w_]*)$") or expression:match("^#(%d+)$")
-					local element, index = expression:match("^#?(BASH_REMATCH%[([^%]]+)%])")
-					if element and expression == "#" .. element then
-						value = tostring(index:find("^[@*]$") and #matches or #required("BASH_REMATCH[" .. number(index) .. "]"))
+					-- name[subscript], with # for how many or how long and ! for which.
+					local sigil, array, subscript = expression:match("^([#!]?)([%a_][%w_]*)(%b[])")
+					local every = subscript == "[@]" or subscript == "[*]"
+					local whole = array and expression == sigil .. array .. subscript
+					if sigil == "#" and whole then
+						local at = not every and number(subscript:sub(2, -2)) or 0
+						local exists = context.vars[array] ~= nil or context.arrays[array] ~= nil
+						if every and context.nounset and not exists then fatal(array .. ": unbound variable")
+						elseif exists and not Words.index(context, array, at) then fatal(array .. subscript .. ": bad array subscript") end
+						value = tostring(every and #Words.elements(context, array) or #required(array, at))
+					elseif sigil == "!" and whole and every then
+						name, words = subscript:sub(2, 2), {}
+						for at, index in ipairs((Words.elements(context, array))) do words[at] = tostring(index) end
+						value = joined(words, name)
 					elseif counted then value = tostring(#required(counted))
 					elseif expression == "#@" or expression == "#*" then value = tostring(#context.args)
 					else
-						name = element or expression:match("^([%a_][%w_]*)") or expression:match("^(%d+)") or expression:match("^([?@*#])")
+						if sigil ~= "" then array = nil end
+						name = array or expression:match("^([%a_][%w_]*)") or expression:match("^(%d+)") or expression:match("^([?@*#])")
 						if not name then bad("bad substitution: ${" .. expression .. "}") end
-						local tail = expression:sub(#name + 1)
+						local tail = expression:sub(#name + (array and #subscript or 0) + 1)
 						words = (name == "@" or name == "*") and context.args or nil
-						if element and index:find("^[@*]$") then
-							if tail ~= "" then bad("unsupported parameter expansion: ${" .. expression .. "}") end
-							name, words = index, matches
-						elseif element then name = "BASH_REMATCH[" .. number(index) .. "]" end
-						value = parameter(name)
+						local index, indices = nil, nil
+						if array and every then
+							name = subscript:sub(2, 2)
+							indices, words = Words.elements(context, array)
+						elseif array then index = number(subscript:sub(2, -2)) end
+						value = words and joined(words, name) or parameter(name, index)
 						local op, operand = tail:match("^(:?[%-%+%=%?])(.*)$")
-						if tail == "" then value = required(name)
+						if tail == "" then value = words and value or required(name, index)
 						elseif op then
 							local absent = value == nil or (op:sub(1, 1) == ":" and value == "")
 								or (words ~= nil and #words == 0)
@@ -615,35 +678,49 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 									value, words = nested(operand, within and "quoted" or "assignment"), nil
 									if action == "?" then fatal(name .. ": " .. (value ~= "" and value or "parameter null or not set")) end
 									if not name:match("^[%a_][%w_]*$") then bad("cannot assign to " .. name) end
-									context.vars[name] = value
+									Words.store(context, name, index or 0, value)
 								end
 							elseif action == "+" then value = "" end
 						elseif tail:match("^:.") then
-							value = required(name)
+							value = words and value or required(name, index)
 							local colon = lengthAt(tail:sub(2))
 							local from = number(tail:sub(2, colon or -1))
 							local count = colon and number(tail:sub(colon + 2)) or nil
-							-- $@ counts from $0, so ${@:1} is every argument.
-							local total = words and #words + 1 or #value
-							if from < 0 then from += total end
-							local stop = not count and total or count < 0 and total + count or math.min(total, from + count)
-							if from < 0 or from > total then from, stop = 0, 0
-							elseif count and count < 0 and (words or stop < from) then
-								bad(count .. ": substring expression < 0")
+							if indices then
+								-- By index, which is not by place when some are missing.
+								if count and count < 0 then bad(count .. ": substring expression < 0") end
+								if from < 0 then from += (indices[#indices] or -1) + 1 end
+								local all = words
+								words = {}
+								for at, position in ipairs(indices) do
+									if from >= 0 and position >= from and (not count or #words < count) then words[#words + 1] = all[at] end
+								end
+								value = joined(words, name)
+							else
+								-- $@ counts from $0, so ${@:1} is every argument.
+								local total = words and #words + 1 or #value
+								if from < 0 then from += total end
+								local stop = not count and total or count < 0 and total + count or math.min(total, from + count)
+								if from < 0 or from > total then from, stop = 0, 0
+								elseif count and count < 0 and (words or stop < from) then
+									bad(count .. ": substring expression < 0")
+								end
+								if words then
+									local all = { parameter("0"), table.unpack(words) }
+									words = {}; table.move(all, from + 1, stop, 1, words)
+								else value = value:sub(from + 1, stop) end
 							end
-							if words then
-								local all = { parameter("0"), table.unpack(words) }
-								words = {}; table.move(all, from + 1, stop, 1, words)
-							else value = value:sub(from + 1, stop) end
 						else
-							value = required(name)
+							local unset = value == nil
+							value = words and value or required(name, index)
 							local rewrite = rewriter(tail, nested)
 							if not rewrite then bad("unsupported parameter expansion: ${" .. expression .. "}") end
 							if words then
 								local rewritten = {}
 								for index, word in ipairs(words) do rewritten[index] = rewrite(word) end
 								words = rewritten
-							else value = rewrite(value) end
+							-- ${x/#/-} puts a - before an empty x, and nothing before no x.
+							elseif not unset then value = rewrite(value) end
 						end
 						if words then value = joined(words, name) end
 					end

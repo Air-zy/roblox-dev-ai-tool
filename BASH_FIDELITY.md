@@ -57,7 +57,7 @@ table is pinned by a test — see **Verification**.
 
 | Area | Detail |
 |---|---|
-| Grammar | `if/elif/else/fi`, `case/esac`, `for`, `while`, `until`, `{ }`, `( )`, `[[ ]]`, `name() { }` and `function name { }`, `!`, `&&`/`\|\|`/`;`, pipelines. Compound commands take redirections and feed pipes. |
+| Grammar | `if/elif/else/fi`, `case/esac`, `for`, `for ((a; b; c))`, `while`, `until`, `{ }`, `( )`, `[[ ]]`, `(( ))`, `name() { }` and `function name { }`, `!`, `&&`/`\|\|`/`;`, pipelines. Compound commands take redirections and feed pipes. |
 | Quoting | Only `$ " \ \`` escape inside double quotes; single quotes are literal; `$'...'` decodes `\n \t \e \xHH \nnn \uHHHH \cX` and the rest. Matches bash exactly. |
 | Expansion order | Brace, then tilde, then parameter/command/arithmetic, then field splitting on `IFS`, then pathname. Values are never re-lexed. |
 | Parameters | `$1 $# $@ $* $?`, `${x}`, `${#x}`, `${x-d} ${x:-d} ${x=d} ${x:=d} ${x+s} ${x:+s} ${x?m} ${x:?m}`, `${x#p} ${x##p} ${x%p} ${x%%p}`, `${x/p/r} ${x//p/r} ${x/#p/r} ${x/%p/r}`, `${x:off:len}`, `${x^} ${x^^} ${x,} ${x,,}`, each on `$@` too. An unquoted `&` in a replacement is the matched text, as in bash 5.2 and later. Lengths and offsets count bytes, as under `LC_ALL=C`. `"$@"` expands to one word per argument and to nothing when empty. |
@@ -65,14 +65,15 @@ table is pinned by a test — see **Verification**.
 | Process substitution | `<(cmd)` is a `/dev/fd/N` file for the statement it is in, read by every command that takes a path and by `< <(cmd)`. Its status is dropped, its output is not cut, and nothing can write to it. It can be read twice, where bash's pipe is empty the second time. |
 | `-` | Piped input, for every command that takes a path. Nothing can write to it. |
 | `set` | `-e`, `-u`, `-o pipefail`, the long names, bundles like `-euo pipefail`, `+` to turn off, and `set -- args`. `-e` has bash's exemptions: a condition, the left of `&&`/`\|\|`, anything after `!`, a brace group ending in a failed `&&`, and command substitutions. |
-| Arithmetic | Own integer parser, not Luau execution. bash precedence including `**` right-associative, C truncation on `/` and `%`, `&& \|\| ?:` short-circuit (so `$((0 && 1/0))` is 0, not a division error). Exact to ±(2^53−1). |
+| Arithmetic | Own integer parser, not Luau execution. bash precedence including `**` right-associative, C truncation on `/` and `%`, `&& \|\| ?:` short-circuit (so `$((0 && 1/0))` is 0, not a division error), `a[i]`, commas. The same in `$(( ))`, `(( ))`, `let` and a subscript. Exact to ±(2^53−1). |
 | Globbing | `*`, `?`, `[a-z]`, `[!x]`, `[[:alpha:]]`, across multiple path segments. Dotfiles need an explicit leading dot. Unmatched patterns pass through untouched (nullglob off). Matching is dynamic-programming, so `*a*a*a*` cannot backtrack exponentially. |
 | Brace expansion | `{a,b}`, nesting, `{1..9}`, `{01..10}` zero-padded, `{a..z}`, `{1..9..2}`. Before parameters, and quoted braces stay literal. |
-| Variables | Per-Terminal, surviving shell calls. `NAME=value`, `export`, `unset`, `local`, prefix assignments (`X=1 cmd` restores, bare `X=1` persists), `local X` with no `=` declares it unset. |
+| Variables | Per-Terminal, surviving shell calls. `NAME=value`, `NAME+=value`, `export`, `declare` (`-a -g -p -x`), `unset`, `local`, prefix assignments (`X=1 cmd` restores, bare `X=1` persists), `local X` with no `=` declares it unset. |
+| Arrays | `a=(x "y z" *.luau)`, `a+=(…)`, `a[i]=`, `a=([4]=x)`, negative and missing indices, `"${a[@]}"`, `${a[*]}`, `${#a[@]}`, `${!a[@]}`, `${a[@]:1:2}` and every other operator on each element, `unset 'a[i]'`, `local`, `mapfile`/`readarray` (`-t -d -n -s`), `read -a`, `PIPESTATUS`. `$a` is element 0. |
 | Scoping | Subshells, pipeline stages and command substitutions fork: they see the caller's variables and functions, and their changes do not escape. Brace groups and functions share the caller's state. `exit`/`return`/`break` inside a fork end that fork only. |
 | Streams | Two of them, ordered. `>` `>>` `<` `2>` `2>>` `&>` `2>&1` `>&2` `>&-` `<<` `<<-`, glued or spaced, in any order. `2>/dev/null` silences without changing status. |
 | Output order | stdout and stderr reach the console interleaved in write order, so a diagnostic appears beside the command that produced it. No newline is injected between them, so `printf abc; cat missing` is byte-identical to bash's. |
-| `read` | `-r`, `-d`, `IFS` splitting, leading/trailing whitespace rules, the remainder-to-the-last-name rule, and a false status at EOF so `while read \|\| [ -n "$line" ]` terminates. |
+| `read` | `-r`, `-d`, `-a`, `IFS` splitting, leading/trailing whitespace rules, the remainder-to-the-last-name rule, and a false status at EOF so `while read \|\| [ -n "$line" ]` terminates. |
 | `printf` | Own format grammar: reusable formats, `-v`, `%s %b %c %q %d %i %u %o %x %X %e %f %g`, `*` widths, precisions, flags, escapes, 64-bit integer conversion. Only float digit conversion defers to Luau. |
 | Heredocs | `<<` expands parameters and substitutions; `<<'EOF'` does not; `<<-` strips leading tabs from body and terminator. `<<< word` is one expanded word and a newline, neither split nor globbed. |
 | Regex | Real BRE/ERE engine (`text/Regex.lua`), not Lua patterns in costume. `grep` is BRE, `-E`/`egrep` is ERE, `-F`/`fgrep` is literal — and `egrep`/`fgrep` are *definitions*, not aliases, so `egrep '[0-9]'` is a class. |
@@ -224,6 +225,10 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `wc -l f` left the name out, and plain `wc` printed labels, so `awk '{print $2}'` got `lines` | wc's own layout |
 | `echo */` and `for d in */` listed scripts that hold nothing | folders only |
 | `command -v run` named a tool the shell cannot start | nothing, status 1 |
+| `((n > 5))` was a subshell running `n` with its output sent to a new script named `5` | arithmetic |
+| `x+=y`, `((i++))`, `let`, `for ((…))` and arrays were errors | all of them |
+| `${x/#/-}` with `x` unset gave `-` | nothing, as for any unset variable |
+| A bad `$((…))` or `${…}`, or a loop out of steps, threw away everything the line had printed | the output, then the error, and the line ends |
 | `no matches` was data once another command followed: `{ grep zz a; cat a; } \| wc -l` counted it and `x=$(grep zz a; echo y)` held it | dropped whenever a command or a file takes the output |
 | `echo x \| grep -r y` searched the piped text, so a loop's `grep -r` found nothing | with `-r` and no path, the cwd |
 | An unknown command was status 2 | 127 |
@@ -368,10 +373,11 @@ is the one handler that can report output and an error together (see
   it extends the ERR trap and there are no traps.
 - `set` options outliving their line. A leftover `-e` would end some later tool
   call at its first empty `grep`. Positional parameters do persist, as variables do.
-- Arrays other than `BASH_REMATCH`, `${!x}` and `${x@Q}`.
+- `declare -A`, which ends the line, because without it every key is element 0.
+  Also `declare -i` and `-r`, `readonly`, `${!x}` and `${x@Q}`.
 - Extended globs, `@(a|b)`, `?(x)`: `[[ $f == *.lua || $f == *.luau ]]` does it.
 - `>(cmd)`.
-- `read -a`, `-n` and `-t`; `bash -x`; `xargs -p`, `-s` and `-E`. Each is refused by name.
+- `read -n` and `-t`; `bash -x`; `xargs -p`, `-s` and `-E`. Each is refused by name.
 - Base-N arithmetic literals: `$((2#101))`, `$((16#ff))`. Decimal, `0x` and
   leading-`0` octal all work.
 - Arithmetic is exact to ±(2^53−1) and errors past it, while `printf %d` carries
@@ -386,7 +392,7 @@ silently.
 |---|---|
 | Shell input | 1 MB per line |
 | Shell output | 4 MB per line; 40 MB down each pipe |
-| Loop/step budget | 10 000 steps, yielding: a `while read` over about 3000 files. `find -exec` has no such limit |
+| Loop/step budget | 10 000 steps, yielding: a `while read` over about 3000 files. What was printed before it is kept. `find -exec` has no such limit |
 | Words from one expansion | 10 000 |
 | Bytes from one expansion | 1 MB |
 | Syntax and arithmetic nesting | 64 |
@@ -706,7 +712,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 196 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 220 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |
