@@ -67,6 +67,13 @@ local PROLOGUE = {
 	-- chunk return the same table and singletons still behave; freshness is per
 	-- run, which is what a real test runner gets from a new process.
 	'local function reload(m) if typeof(m) ~= "Instance" then error("reload takes a ModuleScript instance, as reload(game.ServerStorage.Tests.Foo)", 2) end if __reloaded[m] ~= nil then return __reloaded[m] end if not m.Archivable then error("cannot reload " .. m:GetFullName() .. ": Archivable is false, so it cannot be cloned", 2) end local c = m:Clone() c.Parent = m.Parent local ok, r = pcall(__rawrequire, c) c:Destroy() if not ok then error(r, 2) end __reloaded[m] = r return r end',
+	-- What guardLoops puts in every loop calls this one turn in 64. Studio is frozen
+	-- from one yield to the next, and a deferred function runs at the next yield, so
+	-- __since is when this stretch began. Level 2 names the loop's own line, and
+	-- __turns is not set back on an error, so a loop around the pcall that caught it
+	-- gets it too.
+	'local __turns, __since, __armed, __now, __defer = 0, os.clock(), false, os.clock, task.defer',
+	'local function __tick(limit) if not __armed then __armed = true __defer(function() __armed = false __since = __now() end) end if __now() - __since > limit then error("stopped after " .. limit .. "s without a pause, which freezes everything else. do less, or task.wait() about once a second", 2) end __turns = 0 end',
 	'local __clock = os.clock()',
 	-- table.pack rather than `local __ok, __ret =`: a chunk ending in
 	-- `return a, b` used to lose everything past the first value, silently, and
@@ -81,9 +88,13 @@ local EPILOGUE = {
 }
 local PROLOGUE_LINES = #PROLOGUE
 
+-- How long a chunk may compute without yielding, see guardLoops, and how long
+-- it may take in all when it does pause between pieces of work.
+local SPIN_TIMEOUT = 30
+local WORK_TIMEOUT = 120
+
 -- How long a chunk may stay suspended before the run is abandoned. This is a
--- budget for YIELDING, not for work: a chunk that never yields never reaches the
--- poll loop, so no amount of computation is cut short by it. Generous enough for
+-- budget for YIELDING, not for work, see the poll loop. Generous enough for
 -- a probe that legitimately waits on something, short enough that a wait which
 -- is never going to end does not cost the turn. Not a constant: selfTest drops
 -- it to prove the deadline fires without spending this long to do it.
@@ -127,6 +138,48 @@ local function describe(value: any, depth: number?): string
 	return "{ " .. table.concat(parts, ", ") .. " }"
 end
 
+local LOOPS = { StatWhile = true, StatFor = true, StatForIn = true, StatRepeat = true }
+
+-- Puts a check at the start of every loop's body, on the line it is already on.
+-- Nothing outside can stop a chunk that never yields: a search an agent wrote,
+-- meant to take 25 seconds, held Studio for seven minutes, Stop button included.
+-- ScriptContext:SetTimeout is documented as that limit, and in edit mode it did
+-- not stop a loop in a required module (tried with 1s against a 3.5s loop).
+--
+-- Only this chunk's loops, not those of a module it requires: that would take a
+-- changed copy of the module. Source that does not parse is left for the
+-- compiler to complain about.
+local function guardLoops(code: string): string
+	local root = Fs.syntaxTree(code)
+	if not root then return code end
+	local marks: { [number]: { number } } = {}
+	local seen: { [any]: boolean } = {}
+	local function visit(node: any)
+		if type(node) ~= "table" or seen[node] then return end
+		seen[node] = true
+		if LOOPS[node.kind] then
+			local at = if node.kind == "StatRepeat"
+				then node.location.begin
+				else node.doLocation.end_
+			local line = at.x + 1 -- 0-based, both
+			marks[line] = marks[line] or {}
+			table.insert(marks[line], at.y + (node.kind == "StatRepeat" and #"repeat" or 0))
+		end
+		for _, child in pairs(node) do visit(child) end
+	end
+	visit(root)
+	local lines = code:split("\n")
+	for line, columns in pairs(marks) do
+		table.sort(columns, function(a, b) return a > b end)
+		for _, column in ipairs(columns) do
+			lines[line] = lines[line]:sub(1, column)
+				.. string.format(" __turns += 1 if __turns > 63 then __tick(%g) end ", SPIN_TIMEOUT)
+				.. lines[line]:sub(column + 1)
+		end
+	end
+	return table.concat(lines, "\n")
+end
+
 -- `code` is one-shot; `path` reads the code out of a script instead, so a probe
 -- can be written once and re-run after an edit rather than resent whole. Exactly
 -- Runs a string. INTERNAL: the tool only reaches Exec.run below, which reads the
@@ -140,7 +193,7 @@ local function runSource(self: any, code: string?, home: Instance?): (string?, s
 		return nil, "code execution is disabled — enable it in Settings > Run code"
 	end
 
-	local source = table.concat(PROLOGUE, "\n") .. "\n" .. code .. "\n" .. table.concat(EPILOGUE, "\n")
+	local source = table.concat(PROLOGUE, "\n") .. "\n" .. guardLoops(code) .. "\n" .. table.concat(EPILOGUE, "\n")
 
 	local module = Instance.new("ModuleScript")
 	module.Name = "AgentRun_" .. tostring(os.clock()):gsub("%.", "")
@@ -202,12 +255,11 @@ local function runSource(self: any, code: string?, home: Instance?): (string?, s
 	-- completion and give up on a deadline.
 	--
 	-- A chunk that spins — `while true do end` — never yields, so the loop below
-	-- never gets a turn and this cannot help. That one still freezes Studio until
-	-- script exhaustion, and still needs an Actor with a watchdog to fix.
+	-- never gets a turn. guardLoops stops that one from the inside.
 	--
 	-- ponytail: a timed-out thread is cancelled below on a best effort, which
-	-- measured here collects every park shape a chunk can reach. The Actor upgrade
-	-- above is still the only thing that collects a chunk that never yields at all.
+	-- measured here collects every park shape a chunk can reach. A module that
+	-- spins while it is required is still collected by nothing.
 	local result
 	local ranOk: boolean, requireErr: any = false, nil
 	local finished = false
@@ -223,9 +275,11 @@ local function runSource(self: any, code: string?, home: Instance?): (string?, s
 	if not resumed then
 		ranOk, requireErr, finished = false, resumeErr, true
 	end
-	local deadline = os.clock() + RUN_TIMEOUT
-	while not finished and os.clock() < deadline do
-		task.wait()
+	-- A frame the chunk worked through is a long one, and a frame it only waited in
+	-- is not, so only a little of each counts as waiting.
+	local waited, started = 0, os.clock()
+	while not finished and waited < RUN_TIMEOUT and os.clock() - started < WORK_TIMEOUT do
+		waited += math.min(task.wait(), 0.05)
 	end
 
 	-- One frame before disconnecting, and it is not politeness, without it this
@@ -311,10 +365,12 @@ local function runSource(self: any, code: string?, home: Instance?): (string?, s
 	-- something that edit mode is never going to provide: a LocalScript's
 	-- LocalPlayer, a RemoteEvent's reply, an instance streamed in at runtime.
 	if timedOut then
-		local failure = {
-			string.format("gave up after %gs — suspended on a wait, not looping", RUN_TIMEOUT),
-			"nothing runs here: LocalPlayer is nil, no events fire. WaitForChild(name, 1) returns nil instead of hanging",
-		}
+		local failure = if waited < RUN_TIMEOUT
+			then { string.format("gave up after %gs of work — do less in one run", WORK_TIMEOUT) }
+			else {
+				string.format("gave up after %gs — suspended on a wait, not looping", RUN_TIMEOUT),
+				"nothing runs here: LocalPlayer is nil, no events fire. WaitForChild(name, 1) returns nil instead of hanging",
+			}
 		appendEscaped(failure)
 		return nil, table.concat(failure, "\n")
 	end
@@ -549,6 +605,21 @@ return tostring(a) .. "/" .. tostring(b) .. "/" .. tostring(c)
 		end
 		if not tostring(hungErr):find("gave up", 1, true) then
 			return false, "an endless wait did not report as timed out:\n" .. tostring(hungErr)
+		end
+
+		-- A chunk that never yields is stopped, on the line of its loop and with what
+		-- it had printed. The loop has an end of its own, for when this is broken. One
+		-- that pauses has a new budget after each, and no loop loses its meaning.
+		local savedSpin = SPIN_TIMEOUT
+		SPIN_TIMEOUT = 0.2
+		local spun = runSource(term, "print(\"before\")\nlocal t = os.clock()\nwhile os.clock() - t < 2 do pcall(function() for _ = 1, 9 do end end) end")
+		local paused = runSource(term, "local n = 0\nfor i = 1, 4 do\nlocal t = os.clock()\nrepeat local now = os.clock() until now - t > 0.1\nn += i task.wait() end\nfor _, v in { 1, 2 } do if v == 1 then continue end n += v end\nreturn \"n is \" .. n")
+		SPIN_TIMEOUT = savedSpin
+		if not spun or not spun:find("before", 1, true) or not spun:find(":3: stopped after 0.2s", 1, true) then
+			return false, "a chunk that never yields was not stopped:\n" .. tostring(spun)
+		end
+		if not paused or not paused:find("n is 12", 1, true) then
+			return false, "a chunk that pauses was not left alone:\n" .. tostring(paused)
 		end
 
 		-- script.Parent is the file's parent, not wherever the generated module

@@ -209,16 +209,26 @@ local Parser: any = nil
 -- usually cascade rather than a second real mistake.
 local MAX_SYNTAX_ERRORS = 3
 
--- Returns nil when the source parses, or the errors as text.
-function Fs.syntaxErrors(source: string): string?
+local function parser(): any
 	if not Parser then
 		Parser = require(script.Parent.Parent:WaitForChild("vendor"):WaitForChild("LuauParser")) :: any
 	end
+	return Parser
+end
+
+-- The parsed source, or nil when it does not parse.
+function Fs.syntaxTree(source: string): any
+	local called, parsed, result = pcall(parser().parse, source)
+	return called and parsed and type(result) == "table" and result.root or nil
+end
+
+-- Returns nil when the source parses, or the errors as text.
+function Fs.syntaxErrors(source: string): string?
 	-- pcall'd, and a throw is swallowed rather than reported. This runs AFTER a
 	-- write that already landed, so a checker that breaks must not turn a
 	-- successful write into a failure: saying nothing is the correct way for it
 	-- to fail.
-	local called, parsed, result = pcall(Parser.parse, source)
+	local called, parsed, result = pcall(parser().parse, source)
 	if not called or parsed or type(result) ~= "table" then
 		return nil
 	end

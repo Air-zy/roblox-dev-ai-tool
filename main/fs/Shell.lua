@@ -6809,7 +6809,7 @@ end
 -- Fails loudly if the tokenizer loses track of a quote, a flag form stops
 -- parsing, a glob stops anchoring, or a handler throws on a bare invocation.
 -- The API-dump half of this now lives in Props.selfTest.
-function Shell.selfTest(probe: any): (boolean, string?)
+local function selfTest(probe: any): (boolean, string?)
 	-- The awk language on its own, before the handler that feeds it files.
 	local awkOk, awkErr = Awk.selfTest()
 	if not awkOk then return false, "awk: " .. tostring(awkErr) end
@@ -7923,6 +7923,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 	-- it catches a handler that throws when its operands are missing. Safe to run:
 	-- every command that mutates (rm, mv, cp, set, new, mkdir, touch, ln) needs a
 	-- path and bails before touching anything, and the rest just read the cwd.
+	-- mktemp is the one that needs nothing to make a file, so it only says a name.
 	--
 	-- It does NOT also check for "unknown command" any more. COMMANDS is built by
 	-- walking HANDLERS and dispatch looks the name back up in HANDLERS, so that
@@ -7930,7 +7931,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 	-- for, which was a hand-written list too SHORT, not one with a bad entry.
 	for _, name in ipairs(COMMANDS) do
 		local ok, result = pcall(function()
-			return Shell.run(probe, name)
+			return Shell.run(probe, name == "mktemp" and "mktemp -u" or name)
 		end)
 		if not ok then
 			return false, string.format("shell(%q) threw: %s", name, tostring(result))
@@ -8241,6 +8242,17 @@ function Shell.selfTest(probe: any): (boolean, string?)
 	end
 
 	return true, nil
+end
+
+-- The tests name /tmp, which makes it. A place that had none gets none.
+function Shell.selfTest(probe: any): (boolean, string?)
+	local storage = game:GetService("ServerStorage")
+	local had = storage:FindFirstChild("tmp")
+	local called, ok, err = pcall(selfTest, probe)
+	local made = storage:FindFirstChild("tmp")
+	if made and not had and #made:GetChildren() == 0 then made:Destroy() end
+	if not called then error(ok, 0) end
+	return ok, err
 end
 
 return Shell
