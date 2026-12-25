@@ -507,6 +507,7 @@ function Settings.mountPanel(
 		Position = UDim2.new(0, 0, 0, CHROME_H),
 		CanvasSize = UDim2.new(1, 0, 0, 0),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
 		ScrollBarThickness = 5,
 		ScrollBarImageColor3 = Theme.TEXT_LO,
 	})

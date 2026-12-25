@@ -1040,7 +1040,10 @@ local function selfTest(): (boolean, string?)
 	if filledFinal[1].arguments ~= '{"command":"pwd"}' then
 		return false, "streamed function arguments did not fill an incomplete final item"
 	end
-	local crossModel = toResponseInput({ { role = "assistant", content = blocks } }, "gpt-5.6-sol")
+	-- blocks[5].raw, because that is what Agent stores for a server result.
+	local crossModel = toResponseInput({ { role = "assistant", content = {
+		blocks[1], blocks[2], blocks[3], blocks[4], blocks[5].raw,
+	} } }, "gpt-5.6-sol")
 	if #crossModel ~= 3 or crossModel[1].role ~= "assistant"
 		or crossModel[2].type ~= "function_call" or crossModel[3].type ~= "web_search_call" then
 		return false, "model switching did not discard model-bound encrypted reasoning"

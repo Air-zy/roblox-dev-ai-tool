@@ -1081,31 +1081,45 @@ local function popupRow(
 			Text = marker,
 		})
 	end
-	make("TextLabel", {
+	-- The trailing text takes the width it needs and the label fills the rest, so
+	-- neither is cut while the other has room to spare.
+	local texts = make("Frame", {
 		Parent = row,
 		BackgroundTransparency = 1,
-		Size = UDim2.new(1, -132, 1, 0),
 		Position = UDim2.new(0, 28, 0, 0),
+		Size = UDim2.new(1, chevron and -50 or -38, 1, 0),
+	})
+	make("UIListLayout", {
+		Parent = texts,
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	})
+	local name = make("TextLabel", {
+		Parent = texts,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(0, 0, 1, 0),
 		FontFace = Theme.SANS,
 		TextSize = 14,
 		TextColor3 = selected and Theme.ACCENT or Theme.TEXT_HI,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Text = label,
+		LayoutOrder = 1,
 	})
+	make("UIFlexItem", { Parent = name, FlexMode = Enum.UIFlexMode.Fill })
 	if trailing then
 		make("TextLabel", {
-			Parent = row,
+			Parent = texts,
 			BackgroundTransparency = 1,
-			AnchorPoint = Vector2.new(1, 0),
-			Position = UDim2.new(1, chevron and -22 or -10, 0, 0),
-			Size = UDim2.new(0, 96, 1, 0),
+			Size = UDim2.new(0, 0, 1, 0),
+			AutomaticSize = Enum.AutomaticSize.X,
 			FontFace = Theme.SANS,
 			TextSize = 13,
 			TextColor3 = Theme.TEXT_MED,
-			TextTruncate = Enum.TextTruncate.AtEnd,
 			TextXAlignment = Enum.TextXAlignment.Right,
 			Text = trailing,
+			LayoutOrder = 2,
 		})
 	end
 	if chevron then

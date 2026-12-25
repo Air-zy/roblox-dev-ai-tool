@@ -27,7 +27,7 @@ local CONTEXT = 70
 local MIN_QUERY = 2
 local ROW_ESTIMATE = 46
 local LIST_HEIGHT = 220
-local HINT_HEIGHT = 76
+local HINT_HEIGHT = 80
 
 local function snippetAt(text: string, at: number, len: number): string
 	local from = math.max(1, at - CONTEXT)
@@ -231,7 +231,7 @@ function Find.mount(
 		"Shift+Esc opens this while you are typing — Esc is the only key a",
 		"focused text box hands back.",
 		"· /find <text> searches straight from the message box.",
-		"· Bind your own chord: File ▸ Advanced ▸ Customize Shortcuts ▸",
+		"· Bind your own chord: File > Advanced > Customize Shortcuts,",
 		"  \"Find in chat\".",
 	}, "\n")
 

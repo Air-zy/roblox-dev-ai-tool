@@ -175,6 +175,8 @@ end
 -- as far as a shrunken canvas forces; anything above that is the reader.
 local STICK_SLOP = 16
 local stickToBottom = true
+-- Where the last frame left the view. Out here so Console.clear can reset it.
+local lastPos = 0
 
 local KIND_COLOR: { [string]: Color3 } = {
 	user      = Theme.ACCENT,
@@ -241,7 +243,7 @@ function Console.mount(parent: Instance, layoutOrder: number): ScrollingFrame
 	-- One connection does the whole thing: decide, then pin, once per frame with
 	-- settled numbers. maxY is the bottom of the scroll range, the only fact the
 	-- engine gives us to work with.
-	local lastPos = 0
+	--
 	-- HELD so it can be dropped again. Heartbeat lives on RunService, which
 	-- outlives the plugin, so this goes on running once per frame after an
 	-- unload — against an orphaned `output` it also keeps alive. Studio reloads a
@@ -301,6 +303,9 @@ end
 -- and not the turn still running behind it.
 function Console.clear()
 	stickToBottom = true  -- an empty console is at its bottom by definition
+	-- And has no old position: a session drawn in the same frame as this clear
+	-- would otherwise read as the reader scrolling up, and open at its top.
+	lastPos = 0
 	for _, child in ipairs(output:GetChildren()) do
 		if child:IsA("GuiObject") and child ~= workingRow then
 			child:Destroy()
@@ -550,7 +555,7 @@ function Console.appendLine(text: string, kind: string?): TextBox
 	end
 
 	setLine((KIND_PREFIX[kind or ""] or "") .. text)
-	Console.scrollToBottom(kind == "user")
+	Console.scrollToBottom(kind == "user" or kind == "cmd")
 	return line
 end
 
