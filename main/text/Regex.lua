@@ -274,7 +274,7 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 		return { kind = "class", set = set, negate = negate }
 	end
 
-	local function parseAtom(): Node?
+	local function parseAtom(first: boolean): Node?
 		local c = peek()
 		if c == "" then
 			return nil
@@ -331,12 +331,14 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 			return { kind = "any" }
 		end
 
-		if c == "^" then
+		-- In BRE these two are anchors only at the edges of a pattern, a group or a
+		-- branch, and text anywhere else: `grep '2 ^ (n'`, `grep 'cost $5'`.
+		if c == "^" and (ere or first) then
 			pos += 1
 			return { kind = "anchor", at = "start" }
 		end
 
-		if c == "$" then
+		if c == "$" and (ere or pos == #source or source:find("^\\[)|]", pos + 1) ~= nil) then
 			pos += 1
 			return { kind = "anchor", at = "end" }
 		end
@@ -433,7 +435,7 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 				break
 			end
 			local before = pos
-			local atom = parseAtom()
+			local atom = parseAtom(#items == 0)
 			if failure then
 				return nil
 			end
@@ -442,8 +444,9 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 				break
 			end
 
-			-- Quantifiers stack: `a{2}?` is a lazy repeat of a repeat.
-			while true do
+			-- Quantifiers stack: `a{2}?` is a lazy repeat of a repeat. A `*` that
+			-- opens a BRE is text, and it still opens one after the `^`.
+			while ere or atom.kind ~= "anchor" or atom.at ~= "start" do
 				local bounds, found = parseQuantifier()
 				if not found or not bounds then
 					break
@@ -925,6 +928,13 @@ function Regex.selfTest(): (boolean, string?)
 		-- Anchors and word boundaries.
 		{ pattern = "^ab", subject = "abc", ere = true, want = "ab" },
 		{ pattern = "^bc", subject = "abc", ere = true, want = nil },
+		-- In BRE an anchor away from an edge is text.
+		{ pattern = "2 ^ (n", subject = "x * 2 ^ (n)", want = "2 ^ (n" },
+		{ pattern = "is $5 a", subject = "it is $5 a go", want = "is $5 a" },
+		{ pattern = "x\\|\\(^b\\)", subject = "ab", want = nil },
+		{ pattern = "\\(b$\\)", subject = "ab", want = "b" },
+		{ pattern = "^*a", subject = "*a", want = "*a" },
+		{ pattern = "a^b", subject = "a^b", ere = true, want = nil },
 		{ pattern = "c$", subject = "abc", ere = true, want = "c" },
 		{ pattern = "\\bcat\\b", subject = "a cat here", ere = true, want = "cat" },
 		{ pattern = "\\bcat\\b", subject = "concatenate", ere = true, want = nil },

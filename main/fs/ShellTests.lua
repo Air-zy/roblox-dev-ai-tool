@@ -695,7 +695,7 @@ function Regression.run(Terminal, Shell)
 		check("diff -rq old src; echo $?", "Files old/Main/Child.luau and src/Main/Child.luau differ\n1")
 		check("echo 'return 7' > src/Main.luau; diff -rq old/Main.luau src/Main.luau; diff -rq old/Main src/Main",
 			"Files old/Main.luau and src/Main.luau differ\nFiles old/Main and src/Main differ\nFiles old/Main/Child.luau and src/Main/Child.luau differ")
-		check("find src | sort", "find: requires a pattern or a test — a path on its own lists the whole subtree, which is what `ls -R` is for")
+		check("find src | sort", "src\nsrc/Main.luau\nsrc/Main/Child.luau\nsrc/lib\nsrc/lib/Util.spec.luau\nsrc/notes.md")
 		file("Boot.server", "return 1"); check("cat ../../Boot.server.luau; cd ..; rm -r p ../Boot.server.luau 2>/dev/null; ls p 2>/dev/null; echo $?", "return 12")
 		check("printf 'return 1\\n' | tee K.old.luau K.luau.old K.md >/dev/null 2>&1; ls K*; find . -name 'K*.luau'; rm K* 2>/dev/null",
 			"K.luau.old\nK.md\nK.old.luau\n./K.old.luau")

@@ -255,9 +255,9 @@ local function partition(argv: { string }, spec: FlagSpec?):
 					record(flag, value)
 					rest = ""
 				elseif s.suffix and s.suffix:find(char, 1, true) then
-					-- Letters are more flags: `-ie` is -i and -e here, and in GNU a copy
-					-- named `filee`.
-					local glued = rest:match("^[^%a].*")
+					-- Letters after sed's -i are more flags: `-ie` is -i and -e here, and
+					-- in GNU a copy named `filee`. After date's -I they are its value.
+					local glued = rest:match(char == "i" and "^[^%a].*" or "^.+")
 					record(flag, glued)
 					rest = glued and "" or rest
 				elseif not checked or (s.bool and s.bool:find(char, 1, true)) then
@@ -571,6 +571,13 @@ local SPECS: { [string]: FlagSpec } = {
 				"is its own request — -b sends a Cookie header",
 		},
 	},
+	date = {
+		bool = "uR", value = "d", suffix = "I",
+		long = { ["--utc"] = "bool:-u", ["--universal"] = "bool:-u", ["--date"] = "value:-d",
+			["--iso-8601"] = "optval:-I", ["--rfc-email"] = "bool:-R" },
+		why = { ["-s"] = "sets the clock, and this shell only reads it",
+			["-r"] = "prints a file's own time; `ls -l` and `stat` show that" },
+	},
 	diff = {
 		bool = "abBiqrsuwyE", value = "U",
 		long = { ["--unified"] = "value:-U", ["--brief"] = "bool:-q", ["--recursive"] = "bool:-r",
@@ -614,11 +621,13 @@ local SPECS: { [string]: FlagSpec } = {
 	-- omission: git spells it -b, and -b is already --ignore-space-change above.
 	-- Moving it would leave `git diff -b` parsing as a flag that wants a value.
 	git = {
-		bool = "biwAf", value = "Umn",
+		bool = "biwAfs", value = "Umn",
 		long = { ["--unified"] = "value:-U", ["--ignore-case"] = "bool:-i",
 			["--ignore-all-space"] = "bool:-w", ["--ignore-space-change"] = "bool:-b",
 			["--all"] = "bool:-A", ["--message"] = "value:-m", ["--force"] = "bool:-f",
-			["--branch"] = "value", ["--staged"] = "bool", ["--cached"] = "bool" },
+			["--branch"] = "value", ["--staged"] = "bool", ["--cached"] = "bool",
+			["--short"] = "bool:-s", ["--porcelain"] = "optval:-s", ["--oneline"] = "bool",
+			["--name-only"] = "bool" },
 	},
 	-- No flags, which is a real answer: bash's three all ask for prose this help
 	-- does not carry, so each is refused by name rather than silently accepted
@@ -949,12 +958,146 @@ local HANDLERS: { [string]: (any, { string }, string?) -> string } = {}
 -- runLoopStage already has, and for the same reason: a handler that runs
 -- commands sits above the thing that runs commands.
 local runCommand: (any, { string }, string?) -> (string, boolean)
+local runtimeApi: () -> any
 
 -- -L and -P differ only where symlinks do. Nothing resolves through an
 -- ObjectValue here, so both spellings have the same answer and accepting them is
 -- honest rather than a dropped flag.
 HANDLERS.pwd = function(self)
 	return self:pwd()
+end
+
+-- date: the clock, for a stamp in a file name or a log.
+local DAYS = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }
+local MONTHS = { "January", "February", "March", "April", "May", "June", "July", "August",
+	"September", "October", "November", "December" }
+
+-- Seconds east of UTC at that moment. os.time reads a table as UTC, so what the
+-- local clock shows, read that way, is off by exactly this much.
+local function zoneOffset(at: number): number
+	return os.time(os.date("*t", at) :: any) - at
+end
+
+-- `-d`: @seconds, now, or a date with or without a time and a zone.
+local function parseDate(text: string, utc: boolean): (number?, number?)
+	local seconds, fraction = text:match("^@(%-?%d+)%.?(%d*)$")
+	if seconds then
+		return tonumber(seconds), tonumber((fraction .. "000000000"):sub(1, 9))
+	end
+	local year, month, day, rest = text:match("^(%d%d%d%d)%-(%d%d?)%-(%d%d?)(.*)$")
+	if not year then
+		return nil
+	end
+	local hour, minute, tail = rest:match("^[T ](%d%d?):(%d%d)(.*)$")
+	local second, zone = "0", tail or rest
+	if tail and tail:find("^:%d%d") then
+		second, zone = tail:sub(2, 3), tail:sub(4)
+	end
+	local at = os.time({ year = tonumber(year) :: number, month = tonumber(month) :: number,
+		day = tonumber(day) :: number, hour = tonumber(hour or 0) :: number,
+		min = tonumber(minute or 0) :: number, sec = tonumber(second) :: number })
+	-- The 30th of February comes back as a day in March.
+	local check = os.date("!*t", at) :: any
+	if check.day ~= tonumber(day) or check.month ~= tonumber(month) or check.hour ~= tonumber(hour or 0) then
+		return nil
+	end
+	zone = zone:gsub("^ ", "")
+	local sign, hours, minutes = zone:match("^([+-])(%d%d):?(%d%d)$")
+	if sign then
+		return at - (tonumber(hours) :: number * 3600 + tonumber(minutes) :: number * 60) * (sign == "-" and -1 or 1), 0
+	elseif zone == "Z" or zone == "UTC" or zone == "" and utc then
+		return at, 0
+	end
+	return if zone == "" then at - zoneOffset(at - zoneOffset(at)) else nil, 0
+end
+
+HANDLERS.date = function(_, argv)
+	local flags, values, operands = parse(argv)
+	local utc = flags["-u"] == true
+	local at, nanos = os.time(), 0
+	if DateTime then
+		local millis = DateTime.now().UnixTimestampMillis
+		at, nanos = millis // 1000, millis % 1000 * 1000000
+	end
+	local given = valueOf(values, "-d")
+	if given and given ~= "now" then
+		local parsed, fraction = parseDate(given, utc)
+		if not parsed then
+			return fail("date", string.format("invalid date '%s' — -d takes @SECONDS, now, or " ..
+				"YYYY-MM-DD, with a time as in '2026-01-31 18:05:00' and Z for UTC", given))
+		end
+		at, nanos = parsed, fraction or 0
+	end
+	local format = "+%a %b %e %H:%M:%S %Z %Y"
+	if flags["-R"] then
+		format = "+%a, %d %b %Y %H:%M:%S %z"
+	elseif flags["-I"] then
+		local precision = valueOf(values, "-I") or "date"
+		if precision ~= "date" and precision ~= "seconds" then
+			return fail("date", "-I takes nothing, or `seconds`")
+		end
+		format = precision == "date" and "+%F" or "+%FT%T%:z"
+	end
+	if operands[2] then
+		return fail("date", "extra operand '" .. operands[2] .. "'")
+	elseif operands[1] then
+		if operands[1]:sub(1, 1) ~= "+" then
+			return fail("date", string.format("invalid date '%s' — a format starts with +, as in `date +%%F`", operands[1]))
+		end
+		format = operands[1]
+	end
+
+	local d = os.date(utc and "!*t" or "*t", at) :: any
+	local offset = utc and 0 or zoneOffset(at)
+	local function zone(colon: string): string
+		local minutes = math.abs(offset) // 60
+		return string.format("%s%02d%s%02d", offset < 0 and "-" or "+", minutes // 60, colon, minutes % 60)
+	end
+	local hour12 = (d.hour + 11) % 12 + 1
+	-- What each letter is: a text, or a number with its width and what pads it.
+	local parts: { [string]: any } = {
+		a = DAYS[d.wday]:sub(1, 3), A = DAYS[d.wday], b = MONTHS[d.month]:sub(1, 3), B = MONTHS[d.month],
+		h = MONTHS[d.month]:sub(1, 3), p = d.hour < 12 and "AM" or "PM", P = d.hour < 12 and "am" or "pm",
+		n = "\n", t = "\t", ["%"] = "%", z = zone(""), s = tostring(at),
+		Y = { d.year, 1 }, C = { d.year // 100, 2 }, y = { d.year % 100, 2 }, m = { d.month, 2 }, d = { d.day, 2 },
+		e = { d.day, 2, " " }, H = { d.hour, 2 }, k = { d.hour, 2, " " }, I = { hour12, 2 }, l = { hour12, 2, " " },
+		M = { d.min, 2 }, S = { d.sec, 2 }, j = { d.yday, 3 }, u = { (d.wday + 5) % 7 + 1, 1 }, w = { d.wday - 1, 1 },
+	}
+	-- Windows spells the zone out: the initials are what a terminal prints.
+	parts.Z = "UTC"
+	if not utc then
+		local ok, name = pcall(os.date, "%Z", at)
+		name = ok and tostring(name):match("^%a[%a ]*$") or nil
+		parts.Z = name and (name:find(" ", 1, true) and name:gsub("(%a)%a* ?", "%1") or name) or parts.z
+	end
+	local unknown: string? = nil
+	local long = { F = "%Y-%m-%d", T = "%H:%M:%S", D = "%m/%d/%y", x = "%m/%d/%y", X = "%H:%M:%S",
+		R = "%H:%M", r = "%I:%M:%S %p", c = "%a %b %e %H:%M:%S %Y" }
+	local text = format:sub(2):gsub("%%([FTDxXRrc])", long):gsub("%%([%-_0^]?)(%d*)(:?)([%a%%])", function(flag, width, colon, letter)
+		if letter == "N" then
+			return string.format("%09d", nanos):sub(1, tonumber(width) or 9)
+		elseif colon ~= "" then
+			if letter ~= "z" then unknown = ":" .. letter end
+			return zone(":")
+		end
+		local part = parts[letter]
+		if part == nil then
+			unknown = unknown or letter
+			return ""
+		elseif type(part) == "string" then
+			return flag == "^" and part:upper() or part
+		end
+		local digits = tostring(part[1])
+		if flag == "-" then
+			return digits
+		end
+		local pad = flag == "_" and " " or flag == "0" and "0" or part[3] or "0"
+		return pad:rep((tonumber(width) or part[2]) - #digits) .. digits
+	end)
+	if unknown then
+		return fail("date", "%" .. unknown .. " is not a format this date has")
+	end
+	return text
 end
 
 -- whoami: who is running this, and where.
@@ -2394,13 +2537,14 @@ HANDLERS.find = function(self, argv)
 		total += 1
 	end
 
-	-- A bare `find` would otherwise accept everything from the cwd, which at /
-	-- means walking every descendant of the DataModel for nothing. A path is NOT
-	-- enough to lift that, despite what the refusal used to say: `find /Workspace`
-	-- with no test prints the whole subtree, which is `ls -R` with extra steps.
-	if total == 0 and not minDepth and not maxDepth then
-		return fail("find", "requires a pattern or a test — a path on its own lists " ..
-			"the whole subtree, which is what `ls -R` is for")
+	-- With no test at all everything matches, which is what a list is for and
+	-- not what a deletion is.
+	local deletes = false
+	for _, action in pairs(actions) do
+		deletes = deletes or action.delete == true
+	end
+	if total == 0 and deletes and not minDepth and not maxDepth then
+		return fail("find", "-delete requires a pattern or a test — on its own it deletes everything under the path")
 	end
 
 	local matched: { [Instance]: number } = {}
@@ -2972,6 +3116,7 @@ local function formatHits(hits: { any }, showPath: boolean, showLines: boolean, 
 	if flat then
 		local previous: any = nil
 		for _, hit in ipairs(hits) do
+			if hit.empty then continue end
 			if gapped and previous and (hit.path ~= previous.path or hit.line > previous.line + 1) then
 				out[#out + 1] = "--"
 			end
@@ -2986,6 +3131,7 @@ local function formatHits(hits: { any }, showPath: boolean, showLines: boolean, 
 	local previousLine: number? = nil
 	local indent = showPath and "  " or ""
 	for _, hit in ipairs(hits) do
+		if hit.empty then continue end
 		if showPath and hit.path ~= currentPath then
 			if #out > 0 then
 				out[#out + 1] = ""
@@ -5015,8 +5161,18 @@ HANDLERS.awk = function(self, argv, stdin)
 			local _, writeErr = self:write(path, (existing and getSource(existing) or "") .. text)
 			return writeErr
 		end,
+		-- A shell of its own, as awk starts one: a cd in it stays in it.
+		shell = function(line: string, given: string?, captured: boolean): (string, string, number, string?)
+			local outer = self.toFile
+			self.toFile = outer or captured
+			local printed, complaint, status, rest = Runtime.call(self, { "sh", "-c", line }, runtimeApi(), given)
+			self.toFile = outer
+			return printed, complaint, status, rest
+		end,
 	}
 	local out, err, code = Awk.run(run)
+	-- Whatever it ran left its own answers in these.
+	failed, unmatched, missText, trailer, complaints, rawOutput = false, false, false, nil, {}, false
 	if run.stdinRead then
 		self.stdinRead = true
 	end
@@ -6355,6 +6511,14 @@ HANDLERS.git = function(self, argv)
 			return fail("git", configErr)
 		end
 		local count = numberOf(values, "-n") or 20
+		-- `git log -5`: a number is an operand to the flag parser.
+		for index = #operands, 2, -1 do
+			local most = operands[index]:match("^%-(%d+)$")
+			if most then
+				count = tonumber(most) :: number
+				table.remove(operands, index)
+			end
+		end
 		-- A path narrows the log to the commits that touched it, which is the
 		-- question the whole log cannot answer: when did THIS change. Encoded
 		-- here, where HttpService already lives, because an instance name may
@@ -6372,9 +6536,10 @@ HANDLERS.git = function(self, argv)
 			-- The first line only. A commit body is prose nobody asked for here,
 			-- and a log that wraps is a log nothing can scan.
 			local subject = tostring(commit.message or ""):match("^([^\n]*)") or ""
-			out[#out + 1] = string.format("%s  %s  %s  %s",
-				tostring(entry.sha):sub(1, 7), tostring(author.date or ""):sub(1, 10),
-				tostring(author.name or "?"), subject)
+			local sha = tostring(entry.sha):sub(1, 7)
+			out[#out + 1] = flags["--oneline"] and sha .. " " .. subject
+				or string.format("%s  %s  %s  %s", sha, tostring(author.date or ""):sub(1, 10),
+					tostring(author.name or "?"), subject)
 		end
 		-- A path nothing has touched comes back as an empty list rather than a 404,
 		-- so the empty answer has to name what was asked or it reads as "this
@@ -6584,6 +6749,12 @@ HANDLERS.git = function(self, argv)
 		local status = Git.compare(working, remote)
 
 		if sub == "status" then
+			if flags["-s"] then
+				if #skipped > 0 then
+					note(string.format("%d scripts cannot be versioned — plain `git status` names them", #skipped))
+				end
+				return Git.shortStatus(status, Git.staged())
+			end
 			return Git.formatStatus(cfg, status, Git.staged(), skipped, MAX_LIST)
 		end
 
@@ -6609,6 +6780,10 @@ HANDLERS.git = function(self, argv)
 		end
 		if #wanted == 0 then
 			return ""
+		end
+		if flags["--name-only"] then
+			table.sort(wanted)
+			return table.concat(wanted, "\n")
 		end
 		local out: { string } = {}
 		for index, path in ipairs(wanted) do
@@ -6657,7 +6832,6 @@ HANDLERS.git = function(self, argv)
 		"What exists: %s", sub, sub, GIT_SUB_LIST))
 end
 
-local runtimeApi
 for _, name in ipairs(Runtime.COMMANDS) do
 	HANDLERS[name] = function(self, argv)
 		local out, err, code = Runtime.call(self, argv, runtimeApi())
@@ -7770,10 +7944,6 @@ local function selfTest(probe: any): (boolean, string?)
 			-- The case-sensitivity change has exactly one regression shape: a
 			-- search that used to work now finds nothing. It has to say so.
 			{ line = "grep HUMANOID Cased.luau", want = "grep %-i" },
-			-- awk refuses the three things that run a shell command, and says how
-			-- to write each with a pipe instead.
-			{ line = "awk '{ print | \"sort\" }' Nums.luau", want = "pipe awk's own output" },
-			{ line = "awk 'BEGIN { system(\"ls\") }'", want = "system%(%) runs a shell command" },
 			{ line = "awk '{ print'", want = "syntax error" },
 		}) do
 			local got = Shell.run(probe, case.line)

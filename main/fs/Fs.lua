@@ -298,7 +298,7 @@ end
 Fs.splitLines = splitLines
 
 -- Searching a buffer
-export type GrepHit = { line: number, text: string, match: boolean }
+export type GrepHit = { line: number, text: string, match: boolean, empty: boolean? }
 export type GrepOpts = {
 	invert: boolean?,
 	only: boolean?,
@@ -405,10 +405,18 @@ function Fs.grepLines(lines: { string }, programs: { any }, opts: GrepOpts?): ({
 			if o.only and isMatch and spans then
 				-- -o emits the matched text rather than the line, once per match.
 				-- A context line has nothing to extract and passes through whole.
+				local before = #hits
 				for _, span in ipairs(spans) do
-					hits[#hits + 1] = {
-						line = index, text = lines[index]:sub(span[1], span[2]), match = true,
-					}
+					if span[2] >= span[1] then
+						hits[#hits + 1] = {
+							line = index, text = lines[index]:sub(span[1], span[2]), match = true,
+						}
+					end
+				end
+				-- `[0-9]*` matches every line, and in some of them nothing: a hit
+				-- with no row to print.
+				if #hits == before then
+					hits[#hits + 1] = { line = index, text = "", match = true, empty = true }
 				end
 			else
 				hits[#hits + 1] = { line = index, text = lines[index], match = isMatch }

@@ -78,8 +78,12 @@ end
 function Terminal:resolve(path: string?): (Instance?, string?, string?)
 	local file = self.files and self.files[path] -- a <(cmd) or -, see ShellRuntime
 	if file then
-		if path == "-" then self.stdinRead = true end
+		if path == "-" or path == "/dev/stdin" then self.stdinRead = true end
 		return file
+	end
+	-- `grep -n x {} /dev/null`, `cat /dev/null`, `diff /dev/null f`.
+	if path == "/dev/null" then
+		return Fs.scratchFile(path, "")
 	end
 	return Fs.resolve(self.cwd, path and scratch(path))
 end
@@ -89,8 +93,8 @@ end
 -- of them -- and reading is left alone.
 local function unique(self: any, path: string?, verb: string): (Instance?, string?, boolean)
 	local inst, err, duplicate = self:resolve(path)
-	if inst and self.files and inst == self.files[path] then
-		return nil, string.format("cannot %s %s: it is a command's output, not a regular file", verb, path), true
+	if inst and (path == "/dev/null" or self.files and inst == self.files[path]) then
+		return nil, string.format("cannot %s %s: not a regular file", verb, path), true
 	end
 	if inst and duplicate then
 		return nil, string.format("refusing to %s an ambiguous path: %s. `ls -i` and " ..
@@ -469,7 +473,7 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 					counts[#counts + 1] = { path = instPath, n = total }
 					for _, hit in ipairs(hits) do
 						results[#results + 1] = {
-							path = instPath, line = hit.line, text = hit.text, match = hit.match,
+							path = instPath, line = hit.line, text = hit.text, match = hit.match, empty = hit.empty,
 						}
 					end
 				end

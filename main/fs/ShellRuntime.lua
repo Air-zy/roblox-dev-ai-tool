@@ -45,7 +45,7 @@ Runtime.KEYWORDS = KEYWORDS
 for word in ("if then elif else fi for while until do done case esac in function time { } ! [[ ]]"):gmatch("%S+") do KEYWORDS[word] = true end
 -- What bash runs from a file, for `type -t`. Everything else here is built in there too.
 local FILES = {}
-for word in ("awk basename bash cat chmod cmp column comm cp curl cut diff dirname du egrep env fgrep file find git grep head ln ls md5sum mkdir mktemp mv nl paste readlink realpath rev rm rmdir sed seq sh sha1sum sha256sum shuf sort stat tac tail tee timeout touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
+for word in ("awk basename bash cat chmod cmp column comm cp curl cut date diff dirname du egrep env fgrep file find git grep head ln ls md5sum mkdir mktemp mv nl paste readlink realpath rev rm rmdir sed seq sh sha1sum sha256sum shuf sort stat tac tail tee timeout touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
 -- [[ ]]'s operators, by how their right side is read.
 local MATCHING = { ["="] = true, ["=="] = true, ["!="] = true }
 local ARITHMETIC = { ["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true }
@@ -890,9 +890,11 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 	function dispatch(argv: { string }, stream: any): any
 	local stdin = stream.connected and stream.text:sub(stream.at) or nil
 	local files = terminal.files
-	if stdin and table.find(argv, "-", 2) then
-		terminal.files = table.clone(files or {})
-		terminal.files["-"] = api.file("-", stdin)
+	for _, name in ipairs({ "-", "/dev/stdin" }) do
+		if stdin and table.find(argv, name, 2) then
+			terminal.files = table.clone(terminal.files or {})
+			terminal.files[name] = api.file(name, stdin)
+		end
 	end
 	-- Set by whatever reads it. Going by the command's name instead ended
 	-- `while read f; do grep x "$f"; done` after one file.
@@ -1327,18 +1329,21 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 end
 
 -- One command of this module's, for a handler that starts others: find -exec.
-function Runtime.call(terminal: any, argv: { string }, api: any): (string, string, number)
+-- With `given` it reads that, and what it leaves of it comes back last.
+function Runtime.call(terminal: any, argv: { string }, api: any, given: string?): (string, string, number, string?)
 	local words = {}
 	for index, value in ipairs(argv) do words[index] = Builtins.quote(value) end
 	terminal.shellState = terminal.shellState or initialState(terminal)
 	local state = terminal.shellState
 	local trap = state.trap
 	state.trap = nil -- the line's, not this command's
+	local input = { text = given or "", at = 1, connected = given ~= nil, preserveNewline = given ~= nil }
 	local ran, answer = pcall(execute, Syntax.parse(table.concat(words, " ")), terminal, api,
-		{ steps = 10000, bytes = 0, limit = 4000000 }, { text = "", at = 1 }, 0, false)
+		{ steps = 10000, bytes = 0, limit = 4000000 }, input, 0, false)
 	state.trap = trap
-	if not ran then return "", "bash: " .. tostring(answer) .. "\n", 2 end
-	return text(answer, 1), text(answer, 2), answer.code
+	local rest = given and given:sub(input.at)
+	if not ran then return "", "bash: " .. tostring(answer) .. "\n", 2, rest end
+	return text(answer, 1), text(answer, 2), answer.code, rest
 end
 
 function Runtime.run(terminal: any, line: string?, api: any): (string, number)

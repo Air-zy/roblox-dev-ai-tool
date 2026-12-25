@@ -331,6 +331,32 @@ end
 -- `git status`, rendered. Here rather than in the handler because it is pure:
 -- the handler's half is one request, and a formatter behind a request is a
 -- formatter nothing can test.
+-- `git status --short`: two letters, the index's and the working tree's, and the
+-- path. What is not in either yet comes last.
+function Git.shortStatus(status: Status, staged: { string }): string
+	local rows: { { string } } = {}
+	local function add(paths: { string }, yes: string, no: string)
+		for _, path in ipairs(paths) do
+			local mark = table.find(staged, path) and yes or no
+			rows[#rows + 1] = { mark, path }
+		end
+	end
+	add(status.modified, "M ", " M")
+	add(status.deleted, "D ", " D")
+	add(status.added, "A ", "??")
+	table.sort(rows, function(a, b)
+		if (a[1] == "??") ~= (b[1] == "??") then
+			return b[1] == "??"
+		end
+		return a[2] < b[2]
+	end)
+	local out: { string } = {}
+	for index, row in ipairs(rows) do
+		out[index] = row[1] .. " " .. row[2]
+	end
+	return table.concat(out, "\n")
+end
+
 function Git.formatStatus(cfg: Config, status: Status, staged: { string },
 	skipped: { string }, cap: number): string
 	local head = string.format("On branch %s (%s/%s)", cfg.branch, cfg.owner, cfg.repo)
@@ -790,6 +816,11 @@ function Git.selfTest(): (boolean, string?)
 	end
 	if not shown:match("Changes not staged for commit:\n  modified:   b%.luau\n  deleted:    d%.luau") then
 		return false, "unstaged paths did not stay unstaged:\n" .. shown
+	end
+	local short = Git.shortStatus({ modified = { "a.luau", "z.luau" }, added = { "c.luau", "b.luau" }, deleted = { "d.luau" } } :: any,
+		{ "a.luau", "c.luau" })
+	if short ~= "M  a.luau\nA  c.luau\n D d.luau\n M z.luau\n?? b.luau" then
+		return false, "the short status is not git's:\n" .. short
 	end
 	-- A staged new file is not untracked any more, and showing it in both places
 	-- is how a reader double-counts what a commit is about to do.

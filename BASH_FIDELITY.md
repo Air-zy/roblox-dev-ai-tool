@@ -35,13 +35,13 @@ design spliced `$(...)` into the raw text *before* tokenizing, which is why it
 had to refuse any substitution output containing `; | & ' " \` — that whole
 class of refusal is gone with the design that caused it.
 
-**91 commands**, from `help`:
+**92 commands**, from `help`:
 
 ```
 . : [ awk basename bash break cat cd chmod cmp column comm command continue
-cp curl cut declare diff dirname du echo egrep env eval exit export false
-fgrep file find getopts git grep head help let ln local ls mapfile md5sum
-mkdir mktemp mv nl paste printf pwd read readarray readlink readonly
+cp curl cut date declare diff dirname du echo egrep env eval exit export
+false fgrep file find getopts git grep head help let ln local ls mapfile
+md5sum mkdir mktemp mv nl paste printf pwd read readarray readlink readonly
 realpath return rev rm rmdir sed seq set sh sha1sum sha256sum shift shopt
 shuf sleep sort source stat tac tail tee test timeout touch tr trap tree
 true type typeset uniq unset wc wget which whoami xargs
@@ -91,7 +91,8 @@ table is pinned by a test — see **Verification**.
 | `cut` | LIST syntax (`1`, `1,3`, `2-`, `-3`, `2-4`), always file order with duplicates collapsed; TAB default delimiter; `-s`; empty fields are real fields. |
 | `test`/`[` | `]` required; `!` chains; `-eq` on a non-number is an error, not a false — as bash has it. |
 | `cd` | Silent. `PWD` and `OLDPWD` are ordinary exported variables it maintains; `cd -` reads `$OLDPWD` and prints where it landed. |
-| `find` | `-delete` and `-exec` bind to the `-o` branch they were written in, and the first matching branch claims the node. `-delete` unlinks and refuses a non-empty directory, as `rmdir` does. |
+| `find` | `-delete` and `-exec` bind to the `-o` branch they were written in, and the first matching branch claims the node. `-delete` unlinks and refuses a non-empty directory, as `rmdir` does. With no test a path lists everything under it, but `-delete` alone is refused. |
+| `date` | `-u`, `-I`, `-Iseconds`, `-R`, `+FORMAT` and `-d` with `@SECONDS`, `now` or a `YYYY-MM-DD [HH:MM[:SS]]` and a zone. Words like `yesterday` and the week numbers are refused by name. |
 | `sed` | GNU's, with `-n -E -i[.bak] -s -z -e`: `s y d D p P n N g G h H x a i c r = q Q`, `{ }`, labels with `b t T`, `!`, `0,/x/`, `/x/I`, `\,x,`, `1~2`, `/x/,+3`, `//` for the last pattern, `\U \L \u \l \E` and `\x27`. A script that never ends is stopped after 10 seconds, before anything is written. |
 | `seq` | GNU decimal inference, `first + i*step` (never an accumulator), `-w` pads after the sign. |
 | `xargs` | `-0 -d -n -L -I -r -t -a -P`, its own quoting rules, and its statuses: 123 when a run failed, 124 after a 255, 127 when there is no such command. What it starts reads nothing. `-P` is accepted and runs them one at a time. |
@@ -219,6 +220,9 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `mkdir existing` printed "already exists" and exited 0, so `mkdir d && cd d` entered someone else's d | refuses with `File exists`; `-p` is still the idempotent form |
 | `sort -k2,2n` ignored the letters and sorted as text, only the last `-k` counted, ties kept no order and `-s` did nothing | full key parsing, every key in turn, whole-line last resort, stable |
 | `sed '2,4c X'` printed X once per line, so `sed -i` wrote duplicates | once, where the range ends |
+| `grep '2 ^ (n'`, `grep 'cost $5'` and the same in `sed` found nothing: `^` and `$` were anchors wherever they stood | in BRE they are text away from the edge of a pattern, a group or a branch |
+| `grep -o '[0-9]*'` printed an empty line for every place without a digit | the matches that have text |
+| `cat /dev/null`, `grep -n x f /dev/null` and `cat /dev/stdin` said there is no `dev` | both are read, by every command that reads files |
 | `sed 'p;s/a/b/'` printed the changed line first; `/a/,2p` from past line 2 ran to the end of the file | `p`, `=`, `i` and `c` print as they run; a range whose end has passed is one line |
 | `sed '3i\    return x;'` lost the indentation and the `;`, so `sed -i` inserted damaged code | text after `a\`, `i\`, `c\` keeps its leading blanks, runs to the end of the line and continues past a trailing backslash |
 | `s/a;b/c/` and `/a;/d` were refused, and `1d # note; d` ran the comment | a script is cut where its commands end, not at every `;`; several `-e` are one script |
@@ -357,17 +361,17 @@ Correct calls, listed so they are not mistaken for the section above.
 ### awk
 
 A real interpreter (`text/Awk.lua`), not a column cutter: the whole POSIX
-language, including user functions, `getline` in its four file and input forms,
+language, including user functions, every form of `getline`, `system()`,
 printf, range patterns, paragraph mode and `print > file`, plus the extensions
 every awk in use shares (`delete arr`, `nextfile`, `length(arr)`, `**`, hex
 constants, a regex `RS`). Where POSIX leaves a choice, gawk's reading is taken,
 and 260 vectors are checked against a real gawk (see **Verification**).
 
-Refused, each with the pipe spelling in the message: `system()`,
-`cmd | getline` and `print | cmd`. All three run a shell command from inside a
-handler, which needs a nested, forked shell run that the handler contract does
-not offer. gawk-only functions (`gensub`, `strftime`, `asort`, …) are undefined,
-as in POSIX awk, and the error says where they come from.
+`system()`, `cmd | getline` and `print | cmd` run their command as `sh -c` does,
+in a shell of its own. Nothing runs side by side: a command that awk reads from
+has ended before the first record, and one that awk writes to starts at its
+`close()` or when awk ends. gawk-only functions (`gensub`, `strftime`, `asort`,
+…) are undefined, as in POSIX awk, and the error says where they come from.
 
 Where it differs from gawk:
 
@@ -384,7 +388,7 @@ Where it differs from gawk:
   `LC_ALL=C`.
 
 The exit status is gawk's: `exit N` gives N, a syntax error 1, and a runtime
-error or a refusal 2. A runtime error keeps whatever was printed before it; awk
+error 2. A runtime error keeps whatever was printed before it; awk
 is the one handler that can report output and an error together (see
 `exitStatus` in `Shell.lua`).
 
@@ -742,7 +746,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 258 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 272 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

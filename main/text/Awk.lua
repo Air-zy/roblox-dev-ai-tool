@@ -13,9 +13,9 @@
 -- awk would be worse than either, because `awk '{print $2}'` working says
 -- nothing about whether the next program parses the way awk does.
 --
--- What is refused, by name: system(), `cmd | getline` and `print | cmd`. Each
--- runs a shell command, which needs the shell to run a nested line from inside
--- a handler; the refusal says how to write the same thing with a pipe instead.
+-- system(), `cmd | getline` and `print | cmd` go through a fourth callback,
+-- shell. Nothing runs side by side here: a command that is read from has ended
+-- before the first record is, and one that is written to starts at its close().
 --
 -- Shape: source -> tokens -> AST -> tree-walking interpreter. Not compiled to
 -- Luau source, because loadstring is not available to plugins, and awk text
@@ -331,13 +331,6 @@ local ENDS_STATEMENT: { [string]: boolean } = { [";"] = true, nl = true, ["}"] =
 local ENDS_PRINT: { [string]: boolean } = { [";"] = true, nl = true, ["}"] = true, eof = true,
 	[">"] = true, [">>"] = true, ["|"] = true }
 
-local PIPE_GETLINE = "`cmd | getline` runs a shell command, which this awk does not do; " ..
-	"feed the output in instead: `cmd | awk '...'`, or `awk -v v=\"$(cmd)\" '...'`"
-local PRINT_PIPE = "`print | cmd` pipes into a shell command, which this awk does not do; " ..
-	"pipe awk's own output instead: `awk '...' | cmd`"
-local SYSTEM = "system() runs a shell command, which this awk does not do; print the " ..
-	"commands and run them from the shell, or run them after awk in the same line"
-
 local RECORD = { k = "field", index = { k = "num", v = 0 } }
 
 local function parse(src: string): (any, { string })
@@ -426,9 +419,6 @@ local function parse(src: string): (any, { string })
 	local function builtinCall(): any
 		local tok = advance()
 		local name = tok.v
-		if name == "system" then
-			fail(SYSTEM, tok, 2)
-		end
 		local args
 		if toks[p].t == "(" then
 			advance()
@@ -453,8 +443,9 @@ local function parse(src: string): (any, { string })
 	end
 
 	-- `getline`, `getline var`, `getline < file`, `getline var < file`. The file
-	-- is a primary, not a concatenation, so `getline < file > 0` compares.
-	local function simpleGet(): any
+	-- is a primary, not a concatenation, so `getline < file > 0` compares. After
+	-- `cmd |` there is no file, and a `<` there compares too.
+	local function simpleGet(command: any?): any
 		advance()
 		local target
 		if toks[p].t == "$" then
@@ -475,11 +466,11 @@ local function parse(src: string): (any, { string })
 			end
 		end
 		local file
-		if toks[p].t == "<" then
+		if not command and toks[p].t == "<" then
 			advance()
 			file = primary()
 		end
-		return { k = "getline", target = target, file = file }
+		return { k = "getline", target = target, file = file, command = command }
 	end
 
 	primary = function(): any
@@ -636,25 +627,30 @@ local function parse(src: string): (any, { string })
 		return { k = "concat", items = items }
 	end
 
+	-- Looser than a concatenation and tighter than a comparison:
+	-- `"ls " dir | getline f > 0` is (("ls " dir) | getline f) > 0.
+	local function piped(): any
+		local left = concat()
+		while toks[p].t == "|" and kind(1) == "getline" do
+			advance()
+			left = simpleGet(left)
+		end
+		return left
+	end
+
 	-- Non-associative, as in awk's grammar: `1 < 2 < 3` is a syntax error.
 	local function comparison(): any
-		local left = concat()
+		local left = piped()
 		local k = toks[p].t
-		if k == "|" and kind(1) == "getline" then
-			fail(PIPE_GETLINE, nil, 2)
-		end
 		if not COMPARE[k] or (k == ">" and noGt) then
 			return left
 		end
 		advance()
-		left = { k = "cmp", op = k, a = left, b = concat() }
+		left = { k = "cmp", op = k, a = left, b = piped() }
 		k = toks[p].t
 		if COMPARE[k] and not (k == ">" and noGt) then
 			fail("unexpected " .. describe(toks[p]) .. "; comparisons do not chain, " ..
 				"so parenthesise one of them")
-		end
-		if k == "|" and kind(1) == "getline" then
-			fail(PIPE_GETLINE, nil, 2)
 		end
 		return left
 	end
@@ -766,14 +762,12 @@ local function parse(src: string): (any, { string })
 			end
 			local dest, append
 			local r = toks[p].t
-			if r == ">" or r == ">>" then
+			if r == ">" or r == ">>" or r == "|" then
 				advance()
 				append = r == ">>"
 				dest = concat()
-			elseif r == "|" then
-				fail(PRINT_PIPE, nil, 2)
 			end
-			return { k = k, args = args, dest = dest, append = append }
+			return { k = k, args = args, dest = dest, append = append, pipe = r == "|" }
 		elseif k == "delete" then
 			advance()
 			local array = arrayName()
@@ -2031,9 +2025,43 @@ local function nextMainRecord(rt: any): (string?, string?)
 	end
 end
 
+-- What was printed before a command starts comes before what it prints, and what
+-- awk prints while it runs comes after: gawk empties its buffer at these points.
+local function flushOut(rt: any)
+	table.move(rt.out, 1, #rt.out, #rt.done + 1, rt.done)
+	rt.out = {}
+end
+
+-- One shell command: what it printed, and its status. With no input of its own it
+-- reads awk's, which is all gone once awk has started on it.
+local function runShell(rt: any, command: string, input: string?, captured: boolean): (string, number)
+	local own = input == nil
+	local given = input or if rt.stdinTaken then "" else rt.stdin
+	local out, err, code, rest = rt.host.shell(command, given, captured)
+	if own and not rt.stdinTaken and rest ~= given then
+		rt.stdin, rt.host.stdinRead = rest, true
+	end
+	if err ~= "" then
+		rt.err[#rt.err + 1] = err
+	end
+	return out, code
+end
+
 EVAL.getline = function(rt, node)
 	local text
-	if node.file then
+	if node.command then
+		local command = toStr(rt, eval(rt, node.command))
+		local reader = rt.commands[command]
+		if not reader then
+			local out, code = runShell(rt, command, nil, true)
+			reader = { text = out, pos = 1, code = code }
+			rt.commands[command] = reader
+		end
+		text = readRecord(rt, reader)
+		if text == nil then
+			return 0
+		end
+	elseif node.file then
 		local name = toStr(rt, eval(rt, node.file))
 		local reader = rt.readers[name]
 		if not reader then
@@ -2084,18 +2112,53 @@ local function emit(rt: any, text: string)
 	end
 end
 
-local function flushFile(rt: any, name: string)
+local function flushFile(rt: any, name: string, keep: boolean?)
 	local file = rt.files[name]
-	rt.files[name] = nil
+	if not keep then
+		rt.files[name] = nil
+	end
+	if file.written and #file.chunks == 0 then
+		return
+	end
 	local err = rt.host.write(name, table.concat(file.chunks), file.append)
+	file.chunks, file.append, file.written = {}, true, true
 	if err then
 		rt.err[#rt.err + 1] = string.format("awk: cannot write to `%s': %s\n", name, tostring(err))
 		rt.writeFailed = true
 	end
 end
 
+-- A command may read what awk has written so far.
+local function flushFiles(rt: any)
+	for _, name in ipairs(rt.fileOrder) do
+		if rt.files[name] then
+			flushFile(rt, name, true)
+		end
+	end
+end
+
+local function closePipe(rt: any, command: string): number
+	local chunks = rt.pipes[command]
+	rt.pipes[command] = nil
+	flushFiles(rt)
+	local out, code = runShell(rt, command, table.concat(chunks), false)
+	emit(rt, out)
+	rt.done[#rt.done + 1] = out
+	return code
+end
+
 local function send(rt: any, node: any, text: string)
 	local name = if node.dest then toStr(rt, eval(rt, node.dest)) else "/dev/stdout"
+	if node.pipe then
+		emit(rt, text)
+		if not rt.pipes[name] then
+			flushOut(rt)
+			rt.pipes[name] = {}
+			rt.pipeOrder[#rt.pipeOrder + 1] = name
+		end
+		table.insert(rt.pipes[name], text)
+		return
+	end
 	if name == "/dev/null" then
 		return
 	end
@@ -2349,13 +2412,34 @@ BUILTIN.close = function(rt, args)
 		flushFile(rt, name)
 		found = true
 	end
-	return if found then 0 else -1
+	local status = 0
+	if rt.commands[name] then
+		status = rt.commands[name].code
+		rt.commands[name] = nil
+		found = true
+	end
+	if rt.pipes[name] then
+		flushOut(rt)
+		status = closePipe(rt, name)
+		found = true
+	end
+	return if found then status else -1
 end
 BUILTIN.fflush = function(rt, args)
 	if args[1] then
 		eval(rt, args[1])
 	end
+	flushOut(rt)
 	return 0
+end
+BUILTIN.system = function(rt, args)
+	local command = toStr(rt, eval(rt, args[1]))
+	flushOut(rt)
+	flushFiles(rt)
+	local out, code = runShell(rt, command, nil, false)
+	emit(rt, out)
+	rt.done[#rt.done + 1] = out
+	return code
 end
 
 EVAL.builtin = function(rt, node)
@@ -2626,6 +2710,9 @@ export type RunOptions = {
 	environ: { [string]: string }?,
 	read: (string) -> (string?, string?),
 	write: (string, string, boolean) -> string?,
+	-- A command line and its input, and whether what it prints is read back:
+	-- its output, its errors, its status, and what it left of the input.
+	shell: (string, string?, boolean) -> (string, string, number, string?),
 	breathe: (() -> ())?,
 }
 
@@ -2664,7 +2751,8 @@ function Awk.run(opts: RunOptions): (string, string, number)
 		G = G, functions = program.functions, frame = nil, depth = 0,
 		record = "", fields = nil, nf = 0, dirty = false, recordValue = nil,
 		recordFS = " ", paragraph = false,
-		out = {}, err = {}, bytes = 0, files = {}, fileOrder = {}, readers = {},
+		out = {}, done = {}, err = {}, bytes = 0, files = {}, fileOrder = {}, readers = {},
+		commands = {}, pipes = {}, pipeOrder = {},
 		host = opts, stdin = opts.stdin, current = nil, argIndex = 1,
 		usedFile = false, stdinTaken = false, active = {},
 		steps = 0, started = os.clock(), breathe = opts.breathe or function() end,
@@ -2690,6 +2778,13 @@ function Awk.run(opts: RunOptions): (string, string, number)
 		rt.err[#rt.err + 1] = "awk: " .. message .. "\n"
 		code = 2
 	end
+	-- The newest first, and what awk itself has left to print after them all.
+	for index = #rt.pipeOrder, 1, -1 do
+		if rt.pipes[rt.pipeOrder[index]] then
+			pcall(closePipe, rt, rt.pipeOrder[index])
+		end
+	end
+	flushOut(rt)
 	for _, name in ipairs(rt.fileOrder) do
 		if rt.files[name] then
 			flushFile(rt, name)
@@ -2698,7 +2793,7 @@ function Awk.run(opts: RunOptions): (string, string, number)
 	if rt.writeFailed then
 		code = 2
 	end
-	return table.concat(rt.out), table.concat(rt.err), code
+	return table.concat(rt.done), table.concat(rt.err), code
 end
 
 -- Self-test
@@ -2738,13 +2833,16 @@ function Awk.selfTest(): (boolean, string?)
 		{ program = "{ print } { print 1/0 }", input = "kept\n", want = "kept\n", code = 2 },
 		{ program = "BEGIN { printf \"%d %d\\n\", \"3abc\", -3.9 }", want = "3 -3\n" },
 		{ program = "{ print", want = "", code = 1 },
-		{ program = "BEGIN { system(\"ls\") }", want = "", code = 2 },
+		{ program = "BEGIN { print 1; r = system(\"A\"); print r }", want = "1\nA<x\n>3\n", input = "x\n" },
+		{ program = "BEGIN { print \"h\" } { print | \"S\" } END { print \"t\" }", want = "h\nS<b\na\n>t\n", input = "b\na\n" },
+		{ program = "BEGIN { while (\"C \" 1 | getline l > 0) n++; print n, l, close(\"C 1\") }", want = "1 C 1<> 3\n" },
 	}
 	for index, case in ipairs(cases) do
 		local out, err, code = Awk.run({
 			program = case.program, fs = case.fs, stdin = case.input, operands = {},
 			read = function(path) return files[path], "no such file" end,
 			write = function() return nil end,
+			shell = function(command, given) return command .. "<" .. (given or "") .. ">", "", 3, given end,
 		})
 		if out ~= case.want or code ~= (case.code or 0) then
 			return false, string.format("awk case %d (%s): expected %q exit %d, got %q exit %d %s",
