@@ -536,6 +536,19 @@ function Regression.run(Terminal, Shell)
 		check("printf 'long line\\n' > q.txt; ls -S p.txt q.txt; which ls no.such cat 2>/dev/null; command -v ls cat",
 			"q.txt\np.txt\nls: shell builtin\ncat: shell builtin\nls\ncat")
 		term:shell("rm -r box q.txt")
+		-- xargs, tee and sh -c over real paths, and names that end in a NUL.
+		term:shell("mkdir 'x y'; printf 'one\\n' > 'x y/m n.txt'; printf 'two\\none\\n' > 'x y/o.txt'")
+		check("find 'x y' -name '*.txt' -print0 | xargs -0 cat | sort | tr '\\n' ' '", "one one two ")
+		check("grep -rlZ one 'x y' | xargs -0 -n1 sh -c 'wc -l < \"$0\"' | sort", "1\n2")
+		check("find 'x y' -name '*.txt' -print0 | while IFS= read -r -d '' f; do grep -c one \"$f\"; done", "1\n1")
+		check("find 'x y' -name 'o*' | xargs -I{} sed -i s/two/2/ {} 2>/dev/null; cat 'x y/o.txt'", "2\none\n")
+		check("find 'x y' -name '*.txt' -exec sh -c 'for f; do cat \"$f\"; done' _ {} + | wc -l", "3")
+		check("find 'x y' -name '*.txt' -exec printf '%s,' z \\;", "z,z,")
+		check("{ echo t | tee 'x y/t1' 'x y/t2' | cat; echo u | tee -a 'x y/t1' > /dev/null; cat 'x y/t1'; echo z | tee no/x; echo $?; } 2>/dev/null",
+			"t\nt\nu\nz\n1")
+		check("cd 'x y'; echo 'echo $0 $1' > s.sh 2>/dev/null; bash s.sh q; bash no.sh 2>/dev/null; echo $?; echo q | grep -rhc one; cd ..", "s.sh q\n127\n2")
+		contains("find 'x y' -name '*.txt' -print0 | xargs -0 rm", "removed")
+		term:shell("rm -r 'x y'")
 		-- --include is a glob over the whole name, and repeats.
 		check("grep -rl b . --include=p.txt | wc -l; grep -rl b . --include=P.txt | wc -l", "1\n0")
 		check("grep -rl b . --include='p.*' --include='pp*' | wc -l", "2")

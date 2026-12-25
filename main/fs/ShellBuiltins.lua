@@ -272,4 +272,113 @@ function Builtins.printf(args: { string }): (string, string?, number?)
 	return table.concat(out), diagnostic, status
 end
 
+-- xargs: the options, up to the first word that is not one, and then the command.
+-- A letter maps to whether it takes a value; -i and -l take theirs only when glued.
+local XARGS: { [string]: string } = { n = "value", L = "value", I = "value", d = "value", a = "value", P = "value",
+	i = "glued", l = "glued", ["0"] = "flag", r = "flag", t = "flag", x = "flag" }
+local XARGS_LONG = { ["--max-args"] = "n", ["--delimiter"] = "d", ["--arg-file"] = "a", ["--max-procs"] = "P",
+	["--replace"] = "i", ["--max-lines"] = "l", ["--null"] = "0", ["--no-run-if-empty"] = "r",
+	["--verbose"] = "t", ["--exit"] = "x" }
+local DELIMITERS = { ["\\n"] = "\n", ["\\t"] = "\t", ["\\0"] = "\0", ["\\\\"] = "\\", ["\\r"] = "\r" }
+
+function Builtins.xargsOptions(argv: { string }): (any, any)
+	local options: any, at = {}, 2
+	while argv[at] and argv[at]:find("^%-.") do
+		local word = argv[at]; at += 1
+		if word == "--" then break end
+		local letters = word:sub(2)
+		if word:sub(1, 2) == "--" then
+			local name, glued = word:match("^([^=]+)=?(.*)$")
+			letters = XARGS_LONG[name] and XARGS_LONG[name] .. glued or "-"
+		end
+		while letters ~= "" do
+			local letter = letters:sub(1, 1); letters = letters:sub(2)
+			local kind = XARGS[letter]
+			if not kind then
+				return nil, "unsupported option " .. word .. " — xargs takes -0 -d -n -L -I -r -t -a -P"
+			elseif kind == "flag" then options[letter] = true
+			else
+				local value: string? = letters
+				letters = ""
+				if value == "" then
+					if kind == "glued" then value = letter == "i" and "{}" or "1"
+					else value = argv[at]; at += 1 end
+				end
+				if not value then return nil, "option requires an argument -- '" .. letter .. "'" end
+				letter = letter == "i" and "I" or letter == "l" and "L" or letter
+				if letter == "n" or letter == "L" then
+					local number = tonumber(value)
+					if not number or number < 1 or number % 1 ~= 0 then
+						return nil, "invalid number \"" .. value .. "\" for -" .. letter .. " option"
+					end
+					options[letter] = number
+				elseif letter == "d" then
+					options.d = DELIMITERS[value] or value
+					if #options.d ~= 1 then return nil, "-d takes one character, or \\n, \\t or \\0" end
+				else options[letter] = value end
+			end
+		end
+	end
+	if options["0"] then options.d = "\0" end
+	local command = table.move(argv, at, #argv, 1, {})
+	return options, #command > 0 and command or { "echo" }
+end
+
+-- What each run of the command is handed. Without a delimiter, quotes and
+-- backslashes are read as xargs reads them, and never past the end of a line.
+function Builtins.xargsGroups(text: string, options: any): ({ { string } }?, string?)
+	local groups: { { string } }, items: { string } = {}, {}
+	local size = options.n or options.d and options.L or math.huge
+	local function add(item: string)
+		if #items >= size then groups[#groups + 1] = items; items = {} end
+		items[#items + 1] = item
+	end
+	if options.I then size = 1 end
+	if options.d then
+		local pieces = text:split(options.d)
+		if pieces[#pieces] == "" then pieces[#pieces] = nil end
+		for _, piece in ipairs(pieces) do add(piece) end
+	else
+		local lines = 0
+		for _, line in ipairs(text:split("\n")) do
+			if not line:find("%S") then continue end
+			if options.I then line = line:gsub("^%s+", "") end
+			if not options.I and not line:find("[\"'\\]") then
+				for item in line:gmatch("%S+") do add(item) end
+			else
+				local item: string?, at = nil, 1
+				while at <= #line do
+					local c = line:sub(at, at)
+					if c == "'" or c == '"' then
+						local close = line:find(c, at + 1, true)
+						if not close then
+							return nil, "unmatched " .. (c == "'" and "single" or "double")
+								.. " quote; by default quotes are special to xargs unless you use the -0 option"
+						end
+						item = (item or "") .. line:sub(at + 1, close - 1)
+						at = close
+					elseif c == "\\" then
+						at += 1
+						item = (item or "") .. line:sub(at, at)
+					elseif c:find("%s") and not options.I then
+						if item then add(item) end
+						item = nil
+					else item = (item or "") .. c end
+					at += 1
+				end
+				if item then add(item) end
+			end
+			-- -L counts lines, and one ending in a blank goes on into the next.
+			if options.L and not options.n and not options.I and not line:find("[ \t]$") then
+				lines += 1
+				if lines % options.L == 0 and #items > 0 then groups[#groups + 1] = items; items = {} end
+			end
+		end
+	end
+	if #items > 0 then groups[#groups + 1] = items end
+	-- With nothing to hand over it still runs, once, unless told not to.
+	if #groups == 0 and not options.r and not options.I then groups[1] = {} end
+	return groups, nil
+end
+
 return Builtins

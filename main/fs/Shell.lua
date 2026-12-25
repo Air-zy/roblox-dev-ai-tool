@@ -335,13 +335,6 @@ local UNSUPPORTED: { [string]: string } = {
 	unzip = "no archives here; `git clone <owner>/<repo> [dest]` reads a repository's " ..
 		"scripts straight into the place, which is what a release zip was going to be for",
 	tar = "no archives here; see `unzip`",
-	-- Named with its replacement, because it is reached for as the fallback after
-	-- something else was missing, and the answer nobody wants there is "use the
-	-- run tool", which executes arbitrary Luau at plugin permission to do what a
-	-- pipe already does. curl, wget and awk were on this list for the same reason
-	-- until they became commands.
-	xargs = "no xargs; `for f in $(grep -rl Foo); do ... $f; done` runs a command " ..
-		"per item, and a filter can be piped straight into grep/head/tail/wc/sort/uniq/cut/sed/tr/awk",
 }
 
 -- Which script class a suffix asks for. Owned by Fs, because `write` creates
@@ -430,6 +423,10 @@ end
 -- IS the message. So awk returns its stdout, puts the error through note(), and
 -- sets this.
 local exitStatus: number? = nil
+
+-- The output ends as it should already: NUL-separated names, and what find -exec
+-- gathered from the commands it ran.
+local rawOutput = false
 
 -- Diagnostics are read by the model, so a list of them has the cap a listing has.
 local function firstOf(lines: { string }): string
@@ -588,7 +585,7 @@ local SPECS: { [string]: FlagSpec } = {
 		-- -r/-R and -F are accepted because they are already what this grep does:
 		-- it always walks descendants, and it always matches literal text unless
 		-- -E/-P is given. -a likewise, there is no binary file here to skip.
-		bool = "acEFhHiLlnoPqrRsvwx",
+		bool = "acEFhHiLlnoPqrRsvwxZ",
 		value = "ABCem",
 		long = { ["--include"] = "value", ["--exclude"] = "value", ["--color"] = "optval",
 			["--ignore-case"] = "bool:-i", ["--invert-match"] = "bool:-v", ["--count"] = "bool:-c",
@@ -598,8 +595,8 @@ local SPECS: { [string]: FlagSpec } = {
 			["--max-count"] = "value:-m", ["--extended-regexp"] = "bool:-E",
 			["--fixed-strings"] = "bool:-F", ["--recursive"] = "bool:-r",
 			["--regexp"] = "value:-e", ["--no-filename"] = "bool:-h",
-			["--with-filename"] = "bool:-H" },
-		why = { ["-z"] = NO_NUL, ["-Z"] = NO_NUL },
+			["--with-filename"] = "bool:-H", ["--null"] = "bool:-Z" },
+		why = { ["-z"] = NO_NUL },
 	},
 	-- Subcommands arrive as OPERANDS, so `status` and `config` need nothing
 	-- declared. -b/-i/-w reach diffKey and -U reaches unified, the same four
@@ -690,12 +687,12 @@ local SPECS: { [string]: FlagSpec } = {
 			"`printf '%03g\\n' $(seq 1 10)` formats each value" },
 	},
 	sort = {
-		bool = "bcfnrRsuV", value = "kot",
+		bool = "bcfnrRsuVz", value = "kot",
 		long = { ["--reverse"] = "bool:-r", ["--unique"] = "bool:-u", ["--numeric-sort"] = "bool:-n",
 			["--ignore-case"] = "bool:-f", ["--ignore-leading-blanks"] = "bool:-b",
 			["--version-sort"] = "bool:-V", ["--random-sort"] = "bool:-R", ["--check"] = "bool:-c",
 			["--stable"] = "bool:-s", ["--key"] = "value:-k", ["--field-separator"] = "value:-t",
-			["--output"] = "value:-o" },
+			["--output"] = "value:-o", ["--zero-terminated"] = "bool:-z" },
 		why = { ["-h"] = "sorts by human-readable size suffixes, and -n already sorts " ..
 			"the numbers this shell emits" },
 	},
@@ -1993,7 +1990,6 @@ local FIND_UNSUPPORTED: { [string]: string } = {
 	["-follow"] = "follows symlinks, and nothing resolves through an ObjectValue — see `ln`",
 	["-xdev"] = "stays on one filesystem, and there is only one DataModel",
 	["-mount"] = "stays on one filesystem, and there is only one DataModel",
-	["-print0"] = "separates results with NULs, and everything here is line-oriented text",
 	["-atime"] = "matches access time, and nothing here records a read",
 	["-amin"] = "matches access time, and nothing here records a read",
 }
@@ -2016,7 +2012,7 @@ local function written(argv: { string }, out: string): (string, boolean)
 		if newline then out ..= "\n" end
 	-- awk's bytes are already its own: every print ends in ORS, and a last
 	-- `printf "x"` ends in nothing on purpose.
-	elseif not raw and argv[1] ~= "awk" and out ~= "" and out:sub(-1) ~= "\n" then out ..= "\n" end
+	elseif not raw and not rawOutput and argv[1] ~= "awk" and out ~= "" and out:sub(-1) ~= "\n" then out ..= "\n" end
 	return out, raw
 end
 
@@ -2032,7 +2028,7 @@ HANDLERS.find = function(self, argv)
 	local bare: { string } = {}
 	local minDepth: number? = nil
 	local maxDepth: number? = nil
-	local deleting = false
+	local deleting, separator = false, "\n"
 	local exec: { command: { string }, batch: boolean }? = nil
 	-- Which `-o` branch each action was written in. GNU binds -a tighter than -o
 	-- and evaluates left to right, so in `-name x -o -name E -delete` the delete
@@ -2277,6 +2273,8 @@ HANDLERS.find = function(self, argv)
 			end
 			exec = { command = command, batch = terminator == "+" }
 			act("exec")
+		elseif arg == "-print0" then
+			separator = "\0"
 		elseif arg == "-print" then
 			-- The default action, and printing is all this find does.
 		elseif arg == "-delete" then
@@ -2557,7 +2555,7 @@ HANDLERS.find = function(self, argv)
 			if not missText then pieces[#pieces + 1] = written(one, output) end
 		end
 		failed, unmatched, missText = false, false, false
-		complaints, trailer = kept, #notes > 0 and firstOf(notes) or nil
+		complaints, trailer, rawOutput = kept, #notes > 0 and firstOf(notes) or nil, true
 		-- What a `\;` command answered is not find's status; under `+` it is.
 		exitStatus = rootsMissing and 2 or exec.batch and not clean and 1 or 0
 		return table.concat(pieces)
@@ -2573,6 +2571,10 @@ HANDLERS.find = function(self, argv)
 	if skipped > 0 then
 		-- A note, not a result row: `find / -name '*.luau' | wc -l` counts files.
 		note(string.format("… %d more matches (narrow the path or the pattern)", skipped))
+	end
+	if separator == "\0" then
+		rawOutput = true
+		return table.concat(lines, "\0") .. "\0"
 	end
 	return table.concat(lines, "\n")
 end
@@ -3070,7 +3072,8 @@ HANDLERS.grep = function(self, argv, stdin)
 
 	-- Piped in: filter the stream. A path operand still wins, the way it does in
 	-- a shell: `grep x file` ignores stdin.
-	if stdin and not path then
+	-- With -r and no path it is the cwd that is searched, whatever is piped in.
+	if stdin and not path and not (flags["-r"] or flags["-R"]) then
 		self.stdinRead = true
 		-- One pcall for the whole stream: the only thing that throws is the
 		-- engine's step budget, and a pattern too expensive for one line is too
@@ -3145,11 +3148,18 @@ HANDLERS.grep = function(self, argv, stdin)
 			matching[#matching + 1] = entry.path
 		end
 	end
+	if flags["-Z"] and not (flags["-l"] or flags["-L"]) then
+		return fail("grep", "-Z ends each name with a NUL, so it goes with -l or -L")
+	end
 	local function listed(paths: { string }): string
 		local more = #paths - MAX_LIST
 		if more > 0 and not self.toFile then
 			note(string.format("… %d more files (narrow the path or the pattern)", more))
 			paths = table.move(paths, 1, MAX_LIST, 1, {})
+		end
+		if flags["-Z"] then
+			rawOutput = true
+			return #paths > 0 and table.concat(paths, "\0") .. "\0" or ""
 		end
 		return table.concat(paths, "\n")
 	end
@@ -3387,7 +3397,9 @@ HANDLERS.sort = function(self, argv, stdin)
 	-- `sort a b` means, not two sorted blocks one after the other.
 	local lines: { string } = {}
 	for _, file in ipairs(files) do
-		for _, line in ipairs(splitLines(file.text)) do
+		local pieces = flags["-z"] and file.text:split("\0") or splitLines(file.text)
+		if flags["-z"] and pieces[#pieces] == "" then pieces[#pieces] = nil end
+		for _, line in ipairs(pieces) do
 			lines[#lines + 1] = line
 		end
 	end
@@ -3477,6 +3489,10 @@ HANDLERS.sort = function(self, argv, stdin)
 	end
 
 	local result = endLines(lines)
+	if flags["-z"] then
+		rawOutput = true
+		result = #lines > 0 and table.concat(lines, "\0") .. "\0" or ""
+	end
 	-- -o writes the result to a script instead of returning it, the same way `>`
 	-- does: and through self:write, so it carries an undo recording.
 	local out = valueOf(values, "-o")
@@ -6113,9 +6129,11 @@ end
 local runtimeApi
 for _, name in ipairs(Runtime.COMMANDS) do
 	HANDLERS[name] = function(self, argv)
-		local words = {}; for _, value in ipairs(argv) do words[#words + 1] = Builtins.quote(value) end
-		local out, code = Runtime.run(self, table.concat(words, " "), runtimeApi())
-		failed, unmatched = code > 1, code == 1
+		local out, err, code = Runtime.call(self, argv, runtimeApi())
+		-- Whatever it ran left its own answers in these.
+		failed, unmatched, missText, trailer = false, code ~= 0, false, nil
+		complaints = err ~= "" and { (err:gsub("\n$", "")) } or {}
+		exitStatus, rawOutput = code, true
 		return out
 	end
 end
@@ -6134,7 +6152,7 @@ Shell.COMMANDS = COMMANDS
 -- alone: the runtime reads argv[1] again after this returns.
 function runCommand(self: any, argv: { string }, stdin: string?): (string, boolean)
 	failed, unmatched, missText, trailer, exitStatus = false, false, false, nil, nil
-	complaints = {}
+	complaints, rawOutput = {}, false
 	local args = table.clone(argv)
 	if #args == 0 then
 		return "", true
@@ -6168,8 +6186,10 @@ function runCommand(self: any, argv: { string }, stdin: string?): (string, boole
 	if handler then
 		output = handler(self, args, stdin)
 	elseif isSeparateTool(cmd) then
+		exitStatus = 127
 		return fail("bash", cmd .. " is a separate tool, not a shell command"), false
 	else
+		exitStatus = 127
 		local why = UNSUPPORTED[cmd]
 		if why then
 			return fail("bash", cmd .. ": " .. why), false
@@ -7079,7 +7099,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 	-- wrong answer or an error pointing at the wrong thing.
 	if not failure then
 		for _, case in ipairs({
-			{ line = "grep -Z needle Sample.luau", want = "line%-oriented" },
+			{ line = "grep -z needle Sample.luau", want = "line%-oriented" },
 			{ line = "head -Q Sample.luau", want = "unsupported flag %-Q" },
 			-- A value flag whose value is not a number must say so. Falling back to
 			-- 0 would print no context at all, which reads as "there was none".

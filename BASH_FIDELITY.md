@@ -72,7 +72,7 @@ table is pinned by a test — see **Verification**.
 | Scoping | Subshells, pipeline stages and command substitutions fork: they see the caller's variables and functions, and their changes do not escape. Brace groups and functions share the caller's state. `exit`/`return`/`break` inside a fork end that fork only. |
 | Streams | Two of them, ordered. `>` `>>` `<` `2>` `2>>` `&>` `2>&1` `>&2` `>&-` `<<` `<<-`, glued or spaced, in any order. `2>/dev/null` silences without changing status. |
 | Output order | stdout and stderr reach the console interleaved in write order, so a diagnostic appears beside the command that produced it. No newline is injected between them, so `printf abc; cat missing` is byte-identical to bash's. |
-| `read` | `-r`, `IFS` splitting, leading/trailing whitespace rules, the remainder-to-the-last-name rule, and a false status at EOF so `while read \|\| [ -n "$line" ]` terminates. |
+| `read` | `-r`, `-d`, `IFS` splitting, leading/trailing whitespace rules, the remainder-to-the-last-name rule, and a false status at EOF so `while read \|\| [ -n "$line" ]` terminates. |
 | `printf` | Own format grammar: reusable formats, `-v`, `%s %b %c %q %d %i %u %o %x %X %e %f %g`, `*` widths, precisions, flags, escapes, 64-bit integer conversion. Only float digit conversion defers to Luau. |
 | Heredocs | `<<` expands parameters and substitutions; `<<'EOF'` does not; `<<-` strips leading tabs from body and terminator. `<<< word` is one expanded word and a newline, neither split nor globbed. |
 | Regex | Real BRE/ERE engine (`text/Regex.lua`), not Lua patterns in costume. `grep` is BRE, `-E`/`egrep` is ERE, `-F`/`fgrep` is literal — and `egrep`/`fgrep` are *definitions*, not aliases, so `egrep '[0-9]'` is a class. |
@@ -87,6 +87,10 @@ table is pinned by a test — see **Verification**.
 | `cd` | Silent. `PWD` and `OLDPWD` are ordinary exported variables it maintains; `cd -` reads `$OLDPWD` and prints where it landed. |
 | `find` | `-delete` and `-exec` bind to the `-o` branch they were written in, and the first matching branch claims the node. `-delete` unlinks and refuses a non-empty directory, as `rmdir` does. |
 | `seq` | GNU decimal inference, `first + i*step` (never an accumulator), `-w` pads after the sign. |
+| `xargs` | `-0 -d -n -L -I -r -t -a -P`, its own quoting rules, and its statuses: 123 when a run failed, 124 after a 255, 127 when there is no such command. What it starts reads nothing. `-P` is accepted and runs them one at a time. |
+| `tee` | `-a`; `/dev/stdout` and `/dev/stderr` as targets, here and after `>`. |
+| `bash` / `sh` | `-c 'commands' name args`, a script by path, or piped commands, with `-e -u -o pipefail`. A shell of its own: exported variables go in, nothing comes out. |
+| NUL-ended names | `find -print0`, `grep -lZ`, `sort -z`, `xargs -0`, `read -d ''`, `tr '\0' '\n'`. |
 | `shuf` | Lines of a file or stdin, `-e` operands, or an `-i LO-HI` range, uniformly permuted; `-n` draws only the slots it prints, so `shuf -i 1-1000000 -n 1` is one draw. `-r`, `-o` and `-z` are not taken. |
 | Catastrophic backtracking | 200k step budget per line, and the refusal *names the pattern shape*. Without it Studio freezes — Luau cannot preempt a running chunk. |
 
@@ -211,6 +215,9 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `cat src/* > all.luau` wrote the folders' property listings into it | beside a script a container is `Is a directory` |
 | `wc -l folder a` answered for the folder alone, and `which a b` and `command -v a b` for the first | each is answered |
 | `grep -s` on a missing file exited 0; `grep -h` over several files numbered the lines | 2; the bare lines |
+| `no matches` was data once another command followed: `{ grep zz a; cat a; } \| wc -l` counted it and `x=$(grep zz a; echo y)` held it | dropped whenever a command or a file takes the output |
+| `echo x \| grep -r y` searched the piped text, so a loop's `grep -r` found nothing | with `-r` and no path, the cwd |
+| An unknown command was status 2 | 127 |
 | `find` printed `  [ModuleScript]` after each path, so `find \| while read f` and `$(find …)` named files that do not exist | the path alone |
 | A pipe or `$( )` was fed the capped output: `find . \| wc -l` was at most 100, and a loop over it ran on the first 100 files | caps apply to what the model reads (§5) |
 | `find -delete` and `-exec` acted on the first 100 matches | on all of them |
@@ -244,8 +251,8 @@ Correct calls, listed so they are not mistaken for the section above.
   prose is the divergence here; the status is not. The prose is dropped for a
   downstream stage and by a `||` that handles it, so `grep X f | wc -l` is 0 and
   `grep X f || echo absent` prints exactly `absent`.
-- **`UNSUPPORTED` table** — `chown sudo ps kill man quit compgen unzip tar
-  xargs` each fail with a specific reason and a working substitute, instead of
+- **`UNSUPPORTED` table** — `chown sudo ps kill man quit compgen unzip tar`
+  each fail with a specific reason and a working substitute, instead of
   "command not found".
 - **`find` with no test is refused**, even with `-delete` or `-maxdepth`: a path
   on its own means "everything under here", and that is not a set to delete or
@@ -351,7 +358,7 @@ is the one handler that can report output and an error together (see
 - Arrays other than `BASH_REMATCH`, `${!x}` and `${x@Q}`.
 - Extended globs, `@(a|b)`, `?(x)`: `[[ $f == *.lua || $f == *.luau ]]` does it.
 - `>(cmd)`.
-- `tee`.
+- `read -a`, `-n` and `-t`; `bash -x`; `xargs -p`, `-s` and `-E`. Each is refused by name.
 - Base-N arithmetic literals: `$((2#101))`, `$((16#ff))`. Decimal, `0x` and
   leading-`0` octal all work.
 - Arithmetic is exact to ±(2^53−1) and errors past it, while `printf %d` carries
@@ -686,7 +693,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 185 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 195 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

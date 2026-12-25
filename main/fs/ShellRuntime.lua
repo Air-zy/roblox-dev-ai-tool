@@ -6,7 +6,8 @@ local Words = require(script.Parent:WaitForChild("ShellWords"))
 local Builtins = require(script.Parent:WaitForChild("ShellBuiltins"))
 local Runtime = {}
 
-Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit", "set", "shift", "eval" }
+Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit", "set", "shift", "eval",
+	"xargs", "tee", "bash", "sh" }
 -- Output is an ordered list of { fd, text } chunks rather than one stdout string
 -- and one stderr string. Two strings cannot record that `echo a; cat missing;
 -- echo b` wrote a, then the error, then b: replaying them stream by stream put
@@ -35,6 +36,9 @@ local OPTIONS = { e = "errexit", u = "nounset", errexit = "errexit", nounset = "
 -- [[ ]]'s operators, by how their right side is read.
 local MATCHING = { ["="] = true, ["=="] = true, ["!="] = true }
 local ARITHMETIC = { ["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true }
+-- What only means something to the shell it is typed in, so xargs cannot start it.
+local INTERNAL = { cd = true, read = true, export = true, unset = true, ["local"] = true, ["return"] = true,
+	["break"] = true, ["continue"] = true, exit = true, set = true, shift = true, eval = true, command = true }
 local function validName(name: string): boolean return name:match("^[%a_][%w_]*$") ~= nil end
 
 -- POSIX special builtins. A prefix assignment in front of one PERSISTS after the
@@ -82,7 +86,7 @@ local function fork(terminal: any): any
 	child.shellState = {
 		vars = table.clone(old.vars), exported = table.clone(old.exported), functions = table.clone(old.functions),
 		args = table.clone(old.args), status = old.status, locals = {}, options = table.clone(old.options),
-		matches = old.matches,
+		matches = old.matches, name = old.name,
 	}
 	-- Function context crosses a fork: `local` and `return` are still valid in a
 	-- subshell, a pipeline stage or a substitution written inside a function.
@@ -92,11 +96,11 @@ local function fork(terminal: any): any
 	return child
 end
 
-local function readLine(input: any, raw: boolean): (string, boolean, { [number]: boolean })
+local function readLine(input: any, raw: boolean, delimiter: string): (string, boolean, { [number]: boolean })
 	local out, escaped = {}, {}
 	while input.at <= #input.text do
 		local c = input.text:sub(input.at, input.at); input.at += 1
-		if c == "\n" then return table.concat(out), true, escaped end
+		if c == delimiter then return table.concat(out), true, escaped end
 		if c == "\\" and not raw and input.at <= #input.text then
 			c = input.text:sub(input.at, input.at); input.at += 1
 			if c ~= "\n" then out[#out + 1] = c; escaped[#out] = true end
@@ -125,7 +129,7 @@ end
 local function execute(ast: any, terminal: any, api: any, budget: any, input: any, depth: number, guarded: boolean): any
 	if depth > 32 then return errorResult("shell call depth exceeds 32") end
 	local state = terminal.shellState
-	local runList, runNode
+	local runList, runNode, dispatch
 	local loopDepth, evals = 0, 0
 	-- Above zero while something is testing the status, where set -e must not act.
 	local guard = guarded and 1 or 0
@@ -174,6 +178,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 	-- take the output the line has already printed down with it.
 	local function expand(raw: string, mode: string?): { string }
 		context.args, context.nounset, context.matches = state.args, state.options.nounset, state.matches
+		context.name = state.name
 		local ok, words = pcall(Words.expand, raw, context, mode)
 		if ok then return words end
 		if type(words) ~= "table" then error(words, 0) end
@@ -185,7 +190,8 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		context.fatal, r.flow = nil, "exit"
 		return r
 	end
-	local function builtin(argv: { string }, stream: any): any?
+	local builtin
+	function builtin(argv: { string }, stream: any): any?
 		local cmd = argv[1]
 		if cmd == "true" or cmd == ":" then return result() end
 		if cmd == "false" then return result("", 1) end
@@ -201,15 +207,26 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			return result(out, code or (err and 1 or 0), err and err .. "\n" or nil)
 		end
 		if cmd == "read" then
-			local at, raw = 2, false
+			local at, raw, delimiter = 2, false, "\n"
 			while argv[at] and argv[at]:sub(1, 1) == "-" do
-				if argv[at] == "--" then at += 1; break end
-				if argv[at] ~= "-r" then return errorResult("read: unsupported option " .. argv[at]) end
-				raw = true; at += 1
+				local letters = argv[at]:sub(2); at += 1
+				if letters == "-" then break end
+				while letters ~= "" do
+					local letter = letters:sub(1, 1); letters = letters:sub(2)
+					if letter == "r" then raw = true
+					elseif letter == "d" or letter == "p" then
+						-- -p's prompt is for a terminal, and there is never one.
+						local value = letters
+						if value == "" then value = argv[at]; at += 1 end
+						if not value then return errorResult("read: -" .. letter .. " requires an argument") end
+						if letter == "d" then delimiter = value == "" and "\0" or value:sub(1, 1) end
+						letters = ""
+					else return errorResult("read: unsupported option -" .. letter) end
+				end
 			end
 			local names = {}; table.move(argv, at, #argv, 1, names)
 			for _, name in ipairs(names) do if not validName(name) then return errorResult("read: invalid variable " .. name) end end
-			local line, terminated, escaped = readLine(stream, raw)
+			local line, terminated, escaped = readLine(stream, raw, delimiter)
 			if #names == 0 then state.vars.REPLY = line
 			else
 				local ifs = state.vars.IFS
@@ -329,6 +346,110 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			evals -= 1
 			return answer
 		end
+		if cmd == "tee" then
+			local append, at = false, 2
+			while argv[at] and argv[at]:find("^%-.") do
+				local word = argv[at]; at += 1
+				if word == "--" then break end
+				if word == "-a" or word == "--append" then append = true
+				else return errorResult("tee: unsupported option " .. word .. " — tee takes -a") end
+			end
+			if not stream.connected then return errorResult("tee: requires piped input") end
+			local input = stream.text:sub(stream.at); stream.at = #stream.text + 1
+			local r = result(input)
+			r.preserveNewline = stream.preserveNewline == true
+			for index = at, #argv do
+				local path = argv[index]
+				if path == "/dev/null" then continue end
+				if path == "/dev/stdout" or path == "/dev/stderr" then
+					emit(r.parts, path == "/dev/stdout" and 1 or 2, input, budget)
+					continue
+				end
+				local err, note = api.write(terminal, path, input, append)
+				if err then r.code = 1; emit(r.parts, 2, "tee: " .. err .. "\n", budget)
+				elseif note then emit(r.parts, 2, note .. "\n", budget) end
+			end
+			return r
+		end
+		-- A shell of its own: it gets the exported variables and none of the
+		-- functions or options, and nothing it does to either comes back.
+		if cmd == "bash" or cmd == "sh" then
+			local options, at, inline = {}, 2, false
+			while argv[at] and argv[at]:find("^%-.") do
+				local letters = argv[at]:sub(2); at += 1
+				if letters == "-" then break end
+				for letter in letters:gmatch(".") do
+					local name = letter
+					if letter == "o" then name = argv[at] or ""; at += 1 end
+					if letter == "c" then inline = true
+					elseif OPTIONS[name] then options[OPTIONS[name]] = true
+					elseif letter ~= "l" and letter ~= "i" then
+						return errorResult(cmd .. ": unsupported option -" .. letter .. (letter == "o" and " " .. name or "")
+							.. " — " .. cmd .. " takes -c, -e, -u and -o pipefail")
+					end
+				end
+			end
+			local source, name, input = argv[at], cmd, stream
+			if inline then
+				if not source then return errorResult(cmd .. ": -c requires the commands to run") end
+				at += 1; name = argv[at] or name
+			elseif source then
+				local body, err = api.read(terminal, source)
+				if not body then return result("", 127, cmd .. ": " .. tostring(err) .. "\n") end
+				source, name = body, source
+			elseif stream.connected then
+				source = stream.text:sub(stream.at); stream.at = #stream.text + 1
+				input = { text = "", at = 1, connected = true }
+			else return errorResult(cmd .. ": there is no interactive shell to open — use `" .. cmd .. " -c 'commands'`") end
+			local ok, list = pcall(Syntax.parse, source)
+			if not ok then return errorResult(cmd .. ": " .. tostring(list)) end
+			local child = fork(terminal)
+			local inner = child.shellState
+			for variable in pairs(inner.vars) do
+				if not inner.exported[variable] then inner.vars[variable] = nil end
+			end
+			inner.functions, inner.locals, inner.options, inner.matches = {}, {}, options, nil
+			inner.name, inner.args = name, table.move(argv, at + 1, #argv, 1, {})
+			return contained(execute(list, child, api, budget, input, depth + 1, false))
+		end
+		if cmd == "xargs" then
+			local options, command = Builtins.xargsOptions(argv)
+			if not options then return result("", 1, "xargs: " .. command .. "\n") end
+			local input, err
+			if options.a then
+				input, err = api.read(terminal, options.a)
+				if not input then return result("", 1, "xargs: " .. tostring(err) .. "\n") end
+			elseif stream.connected then input = stream.text:sub(stream.at); stream.at = #stream.text + 1
+			else return errorResult("xargs: requires piped input") end
+			local groups, splitErr = Builtins.xargsGroups(input, options)
+			if not groups then return result("", 1, "xargs: " .. tostring(splitErr) .. "\n") end
+			local r, prose = result(), nil
+			for _, items in ipairs(groups) do
+				tick()
+				local words = table.clone(command)
+				if options.I then
+					for index, word in ipairs(words) do words[index] = table.concat(word:split(options.I), items[1]) end
+				else table.move(items, 1, #items, #words + 1, words) end
+				if options.t then emit(r.parts, 2, table.concat(words, " ") .. "\n", budget) end
+				if INTERNAL[words[1]] then
+					emit(r.parts, 2, "xargs: " .. words[1] .. " is part of the shell, not a command to run — use `sh -c`\n", budget)
+					r.code = 127; break
+				end
+				-- The items were the input, so what it runs has none left to read.
+				local source = options.a and stream or { text = "", at = 1, connected = true }
+				local answer = builtin(words, source) or dispatch(words, source)
+				absorb(r.parts, answer, budget)
+				prose = answer.prose or prose
+				if answer.code == 126 or answer.code == 127 then r.code = answer.code; break end
+				if answer.code == 255 then
+					emit(r.parts, 2, "xargs: " .. words[1] .. ": exited with status 255; aborting\n", budget)
+					r.code = 124; break
+				end
+				if answer.code ~= 0 then r.code = 123 end
+			end
+			if #r.parts == 0 then r.prose = prose end
+			return r
+		end
 		if cmd == "unset" then
 			local start, functions = 2, false
 			if argv[start] == "-f" then functions = true; start += 1 elseif argv[start] == "-v" or argv[start] == "--" then start += 1 end
@@ -351,6 +472,28 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			local r = result(); r.flow, r.levels = cmd, math.min(levels, loopDepth); return r
 		end
 		return nil
+	end
+
+	-- One of the command table's own, with whatever of the stream it asks for.
+	function dispatch(argv: { string }, stream: any): any
+	local stdin = stream.connected and stream.text:sub(stream.at) or nil
+	local files = terminal.files
+	if stdin and table.find(argv, "-", 2) then
+		terminal.files = table.clone(files or {})
+		terminal.files["-"] = api.file("-", stdin)
+	end
+	-- Set by whatever reads it. Going by the command's name instead ended
+	-- `while read f; do grep x "$f"; done` after one file.
+	terminal.stdinRead = false
+	local answer = api.command(terminal, argv, stdin, stream)
+	terminal.files = files
+	if terminal.stdinRead then stream.at = #stream.text + 1 end
+	-- ponytail: a handler returns its whole stdout and its whole stderr, so
+	-- ONE command's two streams still concatenate rather than interleave.
+	-- Ceiling: per-command ordering. Upgrade path is handlers writing chunks.
+	local converted = result(answer.out, answer.code, answer.err)
+	converted.prose, converted.preserveNewline = answer.prose, answer.preserveNewline
+	return converted
 	end
 
 	local function simple(node: any, stream: any): any
@@ -396,24 +539,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			end
 			local handled = builtin(argv, stream)
 			if handled then return handled end
-			local stdin = stream.connected and stream.text:sub(stream.at) or nil
-			local files = terminal.files
-			if stdin and table.find(argv, "-", 2) then
-				terminal.files = table.clone(files or {})
-				terminal.files["-"] = api.file("-", stdin)
-			end
-			-- Set by whatever reads it. Going by the command's name instead ended
-			-- `while read f; do grep x "$f"; done` after one file.
-			terminal.stdinRead = false
-			local answer = api.command(terminal, argv, stdin, stream)
-			terminal.files = files
-			if terminal.stdinRead then stream.at = #stream.text + 1 end
-			-- ponytail: a handler returns its whole stdout and its whole stderr, so
-			-- ONE command's two streams still concatenate rather than interleave.
-			-- Ceiling: per-command ordering. Upgrade path is handlers writing chunks.
-			local converted = result(answer.out, answer.code, answer.err)
-			converted.prose, converted.preserveNewline = answer.prose, answer.preserveNewline
-			return converted
+			return dispatch(argv, stream)
 		end)
 		for name, old in pairs(saved) do state.vars[name] = old[1] end
 		if not ok then error(r, 0) end
@@ -583,8 +709,9 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 					if body == nil then return errorResult(err) end
 					stream = { text = body, at = 1, connected = true, preserveNewline = true }
 				else
-					local target = { kind = path == "/dev/null" and "null" or "file", path = path }
-					if target.kind == "file" then
+					local target = path == "/dev/stdout" and descriptors[1] or path == "/dev/stderr" and descriptors[2]
+						or { kind = path == "/dev/null" and "null" or "file", path = path }
+					if target.kind == "file" and target.path == path then
 						local err = api.write(terminal, path, "", op:find(">>", 1, true) ~= nil)
 						if err then return errorResult(err) end
 					end
@@ -638,7 +765,9 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		for position, statement in ipairs(list) do
 			if statement.joiner == "&&" and last.code ~= 0 or statement.joiner == "||" and last.code == 0 then continue end
 			if statement.joiner == "||" then lastProse = nil end
-			if lastProse then emit(parts, 1, lastProse .. "\n", budget); lastProse = nil end
+			-- For whoever reads the output, so not when a command or a file does.
+			if lastProse and not terminal.toFile then emit(parts, 1, lastProse .. "\n", budget) end
+			lastProse = nil
 			-- The output caps are a context-window measure, so they come off when the
 			-- data is going into a FILE instead: `cat big.luau > copy.luau` was
 			-- writing a copy 1000 lines long, with exit 0 and the truncation note on
@@ -700,6 +829,17 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		return last
 	end
 	return runList(ast, input)
+end
+
+-- One command of this module's, for a handler that starts others: find -exec.
+function Runtime.call(terminal: any, argv: { string }, api: any): (string, string, number)
+	local words = {}
+	for index, value in ipairs(argv) do words[index] = Builtins.quote(value) end
+	terminal.shellState = terminal.shellState or initialState(terminal)
+	local ran, answer = pcall(execute, Syntax.parse(table.concat(words, " ")), terminal, api,
+		{ steps = 10000, bytes = 0, limit = 4000000 }, { text = "", at = 1 }, 0, false)
+	if not ran then return "", "bash: " .. tostring(answer) .. "\n", 2 end
+	return text(answer, 1), text(answer, 2), answer.code
 end
 
 function Runtime.run(terminal: any, line: string?, api: any): (string, number)

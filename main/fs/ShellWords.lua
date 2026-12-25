@@ -517,7 +517,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 		local function parameter(name: string): string?
 			if name == "?" then return tostring(context.status()) end
 			if name == "#" then return tostring(#context.args) end
-			if name == "0" then return "bash" end
+			if name == "0" then return context.name or "bash" end
 			if name:match("^%d+$") then return context.args[tonumber(name)] end
 			if name == "@" or name == "*" then return joined(context.args, name) end
 			local index = name == "BASH_REMATCH" and 0 or tonumber(name:match("^BASH_REMATCH%[(.*)%]$"))
