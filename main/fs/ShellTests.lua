@@ -666,7 +666,13 @@ function Regression.run(Terminal, Shell)
 		check("touch b.luau 'a c.luau' n.md 2>/dev/null; f=(*.luau); echo ${#f[@]} ${f[0]%.luau}; for x in \"${f[@]}\"; do echo 'return 1' > \"$x\"; done; wc -l \"${f[@]}\" | tail -n 1",
 			"2 a c\n 2 total")
 		check("mapfile -t f < <(find . -name '*.luau' | sort); printf '<%s>' \"${f[@]}\"; echo; rm \"${f[@]}\" 2>/dev/null; ls", "<./a c.luau><./b.luau>\nn.md")
-		contains("declare -A m; m[k]=v; echo reached", "declare: -A is not supported, so nothing after it ran")
+		contains("declare -l m=V; echo reached", "declare: -l is not supported, so nothing after it ran")
+		-- Variables outlive a line, and what a script starts from does not.
+		term:shell("declare -A seen; seen[a]=1; ((seen[a]++)); readonly ONCE=1")
+		check("declare -A seen; ((seen[a]++)); echo ${seen[a]}; readonly ONCE=2; echo $ONCE; declare -p seen", "1\n2\ndeclare -A seen=([a]=\"1\")")
+		check("mkdir -p g/a/b; touch g/x.luau g/a/y.luau g/a/b/z.luau 2>/dev/null; echo g/**/*.luau; shopt -s globstar; echo g/**/*.luau; echo g/**; echo g/**/; echo g/!(a); rm -r g 2>/dev/null",
+			"g/a/y.luau\ng/a/b/z.luau g/a/y.luau g/x.luau\ng/ g/a g/a/b g/a/b/z.luau g/a/y.luau g/x.luau\ng/ g/a/ g/a/b/\ng/x.luau")
+		check("touch 'P (1).luau' 2>/dev/null; find . -name '*(1)*'; type -t run; echo $?; rm P*luau 2>/dev/null", "./P (1).luau\n1")
 		check("declare -p f; unset f; cd ..; rm -r arith 2>/dev/null; echo ${#f[@]}", "declare -a f=([0]=\"./a c.luau\" [1]=\"./b.luau\")\n0")
 
 		-- An error in the middle of a line leaves what was printed before it.

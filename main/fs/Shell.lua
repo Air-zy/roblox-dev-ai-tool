@@ -983,7 +983,9 @@ end
 --
 -- ponytail: 1000, which is `cat`'s own line cap, for the same reason — it is the
 -- point where output stops being a value and starts being a context bill.
+-- A command reading it has no context to fill, so there the cap is only on work.
 local MAX_SEQ = 1000
+local MAX_SEQ_PIPED = 100000
 
 -- How many decimals to print, taken from the operands as GNU does, so `seq 0 0.5
 -- 2` reads 0.0 0.5 1.0 and `seq 1 5` stays 1 2 3 rather than 1.0 2.0 3.0.
@@ -992,7 +994,7 @@ local function decimalsOf(text: string): number
 	return frac and #frac or 0
 end
 
-HANDLERS.seq = function(_, argv)
+HANDLERS.seq = function(self, argv)
 	local flags, values, operands = parse(argv)
 	if #operands == 0 or #operands > 3 then
 		return fail("seq", string.format("takes LAST, FIRST LAST, or FIRST STEP LAST " ..
@@ -1022,10 +1024,11 @@ HANDLERS.seq = function(_, argv)
 	if count <= 0 then
 		return ""
 	end
-	if count > MAX_SEQ then
+	local cap = self.toFile and MAX_SEQ_PIPED or MAX_SEQ
+	if count > cap then
 		return fail("seq", string.format("%d values, and the cap is %d — a sequence " ..
 			"cut short is the wrong sequence, so this refuses rather than truncating",
-			count, MAX_SEQ))
+			count, cap))
 	end
 
 	local decimals = math.max(decimalsOf(firstText), decimalsOf(stepText), decimalsOf(lastText))

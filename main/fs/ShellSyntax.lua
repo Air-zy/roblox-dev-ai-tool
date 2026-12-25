@@ -84,8 +84,9 @@ function Syntax.literal(raw: string): string
 	return table.concat(out)
 end
 
--- `regex` is the word after =~, where ( ) and | belong to the pattern.
-function scanWord(text: string, start: number, regex: boolean?): number
+-- `regex` is the word after =~, where ( ) and | belong to the pattern. `command` is
+-- where a command can start, and !( ... ) there is a negated subshell.
+function scanWord(text: string, start: number, regex: boolean?, command: boolean?): number
 	local i, quote = start, nil
 	while i <= #text do
 		local c = text:sub(i, i)
@@ -103,6 +104,8 @@ function scanWord(text: string, start: number, regex: boolean?): number
 		elseif text:sub(i, i + 1) == "<(" then i = substitutionEnd(text, i + 2, ")", 1)
 		elseif regex and c == "(" then i = substitutionEnd(text, i + 1, ")", 1)
 		elseif regex and c == "|" then i += 1
+		elseif c:find("[@?*+!]") and text:sub(i + 1, i + 1) == "(" and not (command and i == start) then
+			i = substitutionEnd(text, i + 2, ")", 1)
 		elseif c:match("[%s;|&<>()]") then break
 		else i += 1 end
 	end
@@ -134,7 +137,8 @@ local function arrayItems(text: string, at: number): ({ any }, number)
 		elseif c:match("%s") then i += 1
 		elseif text:sub(i, i + 1) == "\\\n" then i += 2
 		else
-			local finish = scanWord(text, i)
+			local place = c == "[" and text:match("^%b[]=", i) or ""
+			local finish = scanWord(text, i + #place)
 			if finish == i then bad("unexpected `" .. c .. "` in an array") end
 			items[#items + 1] = { raw = text:sub(i, finish - 1) }
 			i = finish
@@ -148,6 +152,11 @@ local function arithmeticEnd(text: string, at: number): (string?, number?)
 	if not ok or text:sub(inner, inner) ~= ")" then return nil end
 	return text:sub(at + 2, inner - 2), inner + 1
 end
+
+-- The words a command can follow.
+local LEADS = { ["if"] = true, ["then"] = true, ["elif"] = true, ["else"] = true, ["while"] = true,
+	["until"] = true, ["do"] = true, ["{"] = true, ["!"] = true }
+local COMPARES = { ["="] = true, ["=="] = true, ["!="] = true }
 
 function Syntax.lex(text: string): { any }
 	if #text > 1000000 then bad("shell input exceeds 1000000 bytes") end
@@ -204,7 +213,13 @@ function Syntax.lex(text: string): { any }
 				local element = not conditional and tail:match("^[%a_][%w_]*%b[]%+?=")
 				local items, finish = nil, nil
 				if array then items, finish = arrayItems(text, i + #array)
-				else finish = scanWord(text, i + (element and #element or 0), regex) end
+				else
+					local previous = tokens[#tokens]
+					local command = not previous or LEADS[previous.raw]
+						or previous.op and not previous.raw:find("[<>]")
+					if conditional then command = not COMPARES[previous.raw] end
+					finish = scanWord(text, i + (element and #element or 0), regex, command)
+				end
 				local raw = text:sub(i, finish - 1)
 				token = { raw = raw, quoted = raw:find("['\"\\]") ~= nil, items = items }
 				if raw == "[[" then conditional = true elseif raw == "]]" then conditional = false end
@@ -242,7 +257,7 @@ local BINARY = { ["="] = true, ["=="] = true, ["!="] = true, ["=~"] = true, ["<"
 	["-nt"] = true, ["-ot"] = true, ["-ef"] = true }
 
 -- The commands whose operands are assignments.
-Syntax.DECLARES = { export = true, ["local"] = true, declare = true, typeset = true }
+Syntax.DECLARES = { export = true, ["local"] = true, declare = true, typeset = true, readonly = true }
 
 function Syntax.parse(text: string): any
 	local tokens, at, depth = Syntax.lex(text), 1, 0

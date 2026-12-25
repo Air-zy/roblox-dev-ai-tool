@@ -12,11 +12,13 @@ local function fatal(message: string): never error({ fatal = message }, 0) end
 
 -- Element 0 of an array is the variable of the same name, as `$a` has it, so
 -- `scope.arrays` holds only the rest and whatever knows variables knows both. A
--- table in there is replaced, never changed: a subshell shares it.
-function Words.elements(scope: any, name: string): ({ number }, { string })
+-- table in there is replaced, never changed: a subshell shares it. A map, from
+-- declare -A, is one with strings for indices and no element 0, read in the order
+-- of its keys, where bash has one of its own.
+function Words.elements(scope: any, name: string): ({ any }, { string })
 	local rest = scope.arrays[name] or {}
 	local indices, values = {}, {}
-	if scope.vars[name] ~= nil then indices[1] = 0 end
+	if scope.vars[name] ~= nil and scope.kinds[name] ~= "map" then indices[1] = 0 end
 	for index in pairs(rest) do indices[#indices + 1] = index end
 	table.sort(indices)
 	for at, index in ipairs(indices) do values[at] = index == 0 and scope.vars[name] or rest[index] end
@@ -24,7 +26,8 @@ function Words.elements(scope: any, name: string): ({ number }, { string })
 end
 
 -- A negative index counts back from the end. Nil when it goes past the start.
-function Words.index(scope: any, name: string, index: number): number?
+function Words.index(scope: any, name: string, index: any): any
+	if type(index) == "string" then return index end
 	if index < 0 then
 		local indices = Words.elements(scope, name)
 		index += (indices[#indices] or -1) + 1
@@ -32,18 +35,19 @@ function Words.index(scope: any, name: string, index: number): number?
 	return index >= 0 and index or nil
 end
 
-function Words.element(scope: any, name: string, index: number): string?
+function Words.element(scope: any, name: string, index: any): string?
 	local at = Words.index(scope, name, index)
 	if not at or at == 0 then return at and scope.vars[name] end
 	return scope.arrays[name] and scope.arrays[name][at]
 end
 
-function Words.store(scope: any, name: string, index: number, value: string?)
+function Words.store(scope: any, name: string, index: any, value: string?)
 	local at = Words.index(scope, name, index)
+	if at == "" then bad(name .. "[]: bad array subscript") end
 	if not at then fatal(name .. "[" .. index .. "]: bad array subscript") end
 	if at == 0 then scope.vars[name] = value; return end
 	local rest = table.clone(scope.arrays[name] or {})
-	rest[at :: number] = value
+	rest[at] = value
 	scope.arrays[name] = rest
 end
 
@@ -52,13 +56,14 @@ end
 function Words.arithmetic(source: string, scope: any, nesting: number?, strict: boolean?): number
 	local depth = nesting or 0
 	-- An unset name is 0, or an error under `set -u`.
-	local function read(name: string, index: number): number
+	local function read(name: string, index: any): number
 		local value = Words.element(scope, name, index)
 		if strict and value == nil then fatal(name .. ": unbound variable") end
 		return Words.arithmetic(value or "0", scope, depth + 1, strict)
 	end
 	if depth > 32 or #source > 10000 then bad("arithmetic expression is too large or recursive") end
 	local tokens, i = {}, 1
+	local keys = {} -- by token, the key of a map, which is text and not arithmetic
 	while i <= #source do
 		local tail = source:sub(i)
 		local space = tail:match("^%s+")
@@ -75,6 +80,8 @@ function Words.arithmetic(source: string, scope: any, nesting: number?, strict: 
 			or tail:match("^(%*%*)") or tail:match("^([()+*/%%<>&|^!~?:%-=,%[%]])")
 		if not token then bad("unsupported arithmetic near " .. tail:sub(1, 20)) end
 		tokens[#tokens + 1] = token; i += #token
+		local key = scope.kinds[token] == "map" and source:match("^%b[]", i)
+		if key then keys[#tokens] = key:sub(2, -2); i += #key end
 	end
 	local precedence = { ["||"] = 1, ["&&"] = 2, ["|"] = 3, ["^"] = 4, ["&"] = 5,
 		["=="] = 6, ["!="] = 6, ["<"] = 7, ["<="] = 7, [">"] = 7, [">="] = 7,
@@ -111,7 +118,7 @@ function Words.arithmetic(source: string, scope: any, nesting: number?, strict: 
 		elseif token == "+" or token == "-" or token == "!" or token == "~" then
 			left = { unary = token, rhs = parse(12, level + 1) }
 		elseif token and token:match("^[%w_]+$") then
-			left = { value = token }
+			left = { value = token, index = keys[at - 1] and { key = keys[at - 1] } }
 			if tokens[at] == "[" and token:match("^[%a_]") then
 				at += 1; left.index = sequence(level + 1)
 				if tokens[at] ~= "]" then bad("arithmetic: missing ]") end
@@ -158,7 +165,8 @@ function Words.arithmetic(source: string, scope: any, nesting: number?, strict: 
 		if high >= 2147483648 then high -= 4294967296 end
 		return integer(high * 4294967296 + fn(a % 4294967296, b % 4294967296))
 	end
-	local function eval(node: any): number
+	local function eval(node: any): any
+		if node.key then return node.key end
 		local target = node.target
 		local index = target and target.index and eval(target.index) or 0
 		if node.step then
@@ -219,16 +227,34 @@ end
 -- `&` is no glob character, but an unquoted one in ${x/pattern/replacement}
 -- stands for the matched text, so quoting has to be recorded for it as well.
 local function quotedChar(char: string): string
-	return char:find("[\\*?%[%]&]") and ("\\" .. char) or char
+	return char:find("[\\*?%[%]&()|]") and ("\\" .. char) or char
 end
 
 local CLASSES = { alnum = "%w", alpha = "%a", blank = "[ \t]", cntrl = "%c", digit = "%d",
 	graph = "[%w%p]", lower = "%l", print = "[%w%p ]", punct = "%p", space = "%s", upper = "%u", xdigit = "%x" }
 
+-- The choices of @(a|b), from just past its parenthesis, and where it closes.
+local function alternatives(pattern: string, at: number): ({ string }?, number)
+	local out, level, from, i = {}, 0, at, at
+	while i <= #pattern do
+		local c = pattern:sub(i, i)
+		if c == "\\" then i += 1
+		elseif c == "[" then i = pattern:find("]", i + 2, true) or i
+		elseif c == "(" then level += 1
+		elseif c == ")" and level > 0 then level -= 1
+		elseif c == ")" or c == "|" and level == 0 then
+			out[#out + 1] = pattern:sub(from, i - 1); from = i + 1
+			if c == ")" then return out, i end
+		end
+		i += 1
+	end
+	return nil, at
+end
+
 -- Glob matcher shared by pathname expansion, case and ${x#pattern}. Backslash
 -- records quote protection; bracket classes/ranges have shell spelling, not
--- regex spelling.
-local function glob(pattern: string): { any }
+-- regex spelling. `extended` reads @(a|b), ?( ), *( ), +( ) and !( ).
+local function glob(pattern: string, extended: boolean?): { any }
 	local tokens, i = {}, 1
 	local function character(at: number): (string, number)
 		if pattern:sub(at, at) == "\\" and at < #pattern then return pattern:sub(at + 1, at + 1), at + 2 end
@@ -236,7 +262,13 @@ local function glob(pattern: string): { any }
 	end
 	while i <= #pattern do
 		local c = pattern:sub(i, i)
-		if c == "\\" then
+		local choices, close = nil, i
+		if extended and pattern:find("^[@?*+!]%(", i) then choices, close = alternatives(pattern, i + 2) end
+		if choices then
+			local options = {}
+			for index, choice in ipairs(choices) do options[index] = glob(choice, true) end
+			tokens[#tokens + 1] = { group = c, options = options }; i = close + 1
+		elseif c == "\\" then
 			local value, after = character(i); tokens[#tokens + 1] = { literal = value }; i = after
 		elseif c == "*" or c == "?" then
 			if c ~= "*" or not tokens[#tokens] or not tokens[#tokens].star then
@@ -271,21 +303,51 @@ local function glob(pattern: string): { any }
 	return tokens
 end
 
--- Every length of `text` the whole pattern matches from the front: ends[n] is
--- true when it matches text:sub(1, n).
-local function reach(tokens: { any }, text: string): { [number]: boolean }
+-- Where in `text` the tokens can stop, having started anywhere in `previous`.
+local function advance(tokens: { any }, text: string, previous: { [number]: boolean }, budget: any): { [number]: boolean }
 	-- Dynamic programming bounds work to pattern x text, avoiding exponential
 	-- backtracking on inputs such as *a*a*a*a*a* followed by a failing suffix.
-	local previous = { [0] = true }
 	for _, token in ipairs(tokens) do
-		local current = { [0] = token.star and previous[0] or false }
-		for at = 1, #text do
-			local c = text:sub(at, at)
-			if token.star then current[at] = previous[at] or current[at - 1]
+		budget.steps -= #text + 1
+		if budget.steps < 0 then bad("glob match exceeds 1000000 steps") end
+		local current = {}
+		if token.group then
+			local op = token.group
+			local function once(starts: { [number]: boolean }): { [number]: boolean }
+				local ends = {}
+				for _, option in ipairs(token.options) do
+					for at, on in pairs(advance(option, text, starts, budget)) do ends[at] = ends[at] or on end
+				end
+				return ends
+			end
+			if op == "!" then
+				for start, on in pairs(previous) do
+					if not on then continue end
+					local ends = once({ [start] = true })
+					for at = start, #text do current[at] = current[at] or not ends[at] end
+				end
 			else
-				local matches = token.any or token.literal == c
-					or (token.members ~= nil and (token.members[c] == true) ~= token.negate)
-				current[at] = previous[at - 1] and matches
+				if op == "?" or op == "*" then current = table.clone(previous) end
+				local starts, more = previous, true
+				while more do
+					more = false
+					local fresh = {}
+					for at, on in pairs(once(starts)) do
+						if on and not current[at] then current[at] = true; fresh[at] = true; more = op == "*" or op == "+" end
+					end
+					starts = fresh
+				end
+			end
+		else
+			current[0] = token.star and previous[0] or false
+			for at = 1, #text do
+				local c = text:sub(at, at)
+				if token.star then current[at] = previous[at] or current[at - 1]
+				else
+					local matches = token.any or token.literal == c
+						or (token.members ~= nil and (token.members[c] == true) ~= token.negate)
+					current[at] = previous[at - 1] and matches
+				end
 			end
 		end
 		previous = current
@@ -293,27 +355,40 @@ local function reach(tokens: { any }, text: string): { [number]: boolean }
 	return previous
 end
 
-function Words.matcher(pattern: string): (string) -> boolean
-	local tokens = glob(pattern)
-	return function(text)
-		if (#pattern + 1) * (#text + 1) > 1000000 then bad("glob match exceeds 1000000 steps") end
-		return reach(tokens, text)[#text] == true
-	end
+-- Every length of `text` the whole pattern matches from the front: ends[n] is
+-- true when it matches text:sub(1, n).
+local function reach(tokens: { any }, text: string): { [number]: boolean }
+	return advance(tokens, text, { [0] = true }, { steps = 1000000 })
 end
 
+local function reversed(tokens: { any }): { any }
+	local out = {}
+	for at = #tokens, 1, -1 do
+		local token = tokens[at]
+		if token.group then
+			local options = {}
+			for index, option in ipairs(token.options) do options[index] = reversed(option) end
+			token = { group = token.group, options = options }
+		end
+		out[#out + 1] = token
+	end
+	return out
+end
+
+function Words.matcher(pattern: string, extended: boolean?): (string) -> boolean
+	local tokens = glob(pattern, extended)
+	return function(text) return reach(tokens, text)[#text] == true end
+end
+
+-- As the shell has it. find's -name knows no @( ), so `*(1)` is a name to it.
 function Words.matches(pattern: string, text: string): boolean
-	return Words.matcher(pattern)(text)
+	return Words.matcher(pattern, true)(text)
 end
 
 -- How many characters of one end of `text` the pattern covers, or nil. A suffix
 -- is the same question asked of both read backwards.
 local function covers(tokens: { any }, text: string, suffix: boolean, longest: boolean): number?
-	if (#tokens + 1) * (#text + 1) > 1000000 then bad("glob match exceeds 1000000 steps") end
-	if suffix then
-		local reversed = {}
-		for at = #tokens, 1, -1 do reversed[#reversed + 1] = tokens[at] end
-		tokens, text = reversed, text:reverse()
-	end
+	if suffix then tokens, text = reversed(tokens), text:reverse() end
 	local ends = reach(tokens, text)
 	for n = longest and #text or 0, longest and 0 or #text, longest and -1 or 1 do
 		if ends[n] then return n end
@@ -338,7 +413,7 @@ local function replace(text: string, tokens: { any }, with: string, anchor: stri
 	end
 	if #tokens == 0 then return text end
 	local star, first = false, tokens[1].literal
-	for _, token in ipairs(tokens) do star = star or token.star == true end
+	for _, token in ipairs(tokens) do star = star or token.star == true or token.group ~= nil end
 	local out, at, steps = {}, 1, 0
 	repeat
 		local n = nil
@@ -351,6 +426,10 @@ local function replace(text: string, tokens: { any }, with: string, anchor: stri
 		end
 		if n and (n > 0 or text == "") then
 			out[#out + 1] = filled(text:sub(at, at + n - 1)); at += n
+			if not global then break end
+		elseif n then
+			-- Matched nothing, which *(x) can: the replacement goes in before the character.
+			out[#out + 1] = filled("") .. text:sub(at, at); at += 1
 			if not global then break end
 		else out[#out + 1] = text:sub(at, at); at += 1 end
 	until at > #text
@@ -400,12 +479,12 @@ end
 
 -- What ${x#p} ${x%p} ${x/p/r} ${x^p} ${x,p} do to a value, or nil when the tail is
 -- none of them. A function because $@ applies it to each argument.
-local function rewriter(tail: string, nested: (string, string) -> string): ((string) -> string)?
+local function rewriter(tail: string, nested: (string, string) -> string, extended: boolean?): ((string) -> string)?
 	local op = tail:sub(1, 1)
 	local twice = tail:sub(2, 2) == op
 	local rest = tail:sub(twice and 3 or 2)
 	if op == "#" or op == "%" then
-		local tokens = glob(nested(rest, "pattern"))
+		local tokens = glob(nested(rest, "pattern"), extended)
 		return function(text)
 			local n = covers(tokens, text, op == "%", twice) or 0
 			return op == "%" and text:sub(1, #text - n) or text:sub(n + 1)
@@ -414,11 +493,11 @@ local function rewriter(tail: string, nested: (string, string) -> string): ((str
 		local slash = delimiter(rest)
 		local pattern = slash and rest:sub(1, slash - 1) or rest
 		local anchor = not twice and pattern:match("^[#%%]") or nil
-		local tokens = glob(nested(anchor and pattern:sub(2) or pattern, "pattern"))
+		local tokens = glob(nested(anchor and pattern:sub(2) or pattern, "pattern"), extended)
 		local with = slash and nested(rest:sub(slash + 1), "pattern") or ""
 		return function(text) return replace(text, tokens, with, anchor, twice) end
 	elseif op == "^" or op == "," then
-		local tokens = rest ~= "" and glob(nested(rest, "pattern")) or nil
+		local tokens = rest ~= "" and glob(nested(rest, "pattern"), extended) or nil
 		return function(text)
 			return (text:gsub(twice and "." or "^.", function(c)
 				if tokens and not reach(tokens, c)[1] then return c end
@@ -493,17 +572,39 @@ end
 
 local function paths(field: any, context: any): { string }
 	if not field.magic then return { field.text } end
+	local options = context.options
 	local absolute = field.text:sub(1, 1) == "/"
+	local function shown(name: string, segment: string): boolean
+		return name:sub(1, 1) ~= "." or segment:sub(1, 1) == "." or options.dotglob == true
+	end
 	local current = { absolute and "/" or "" }
 	for segment, slash in field.pattern:gmatch("([^/]+)(/?)") do
 		local nextPaths = {}
 		for _, parent in ipairs(current) do
 			local prefix = parent == "" and "" or parent == "/" and "/" or parent .. "/"
-			if not segment:find("[*?%[]") then
+			if segment == "**" and options.globstar then
+				-- Itself and every folder under it, and what they hold when nothing follows.
+				local last = slash == ""
+				if not last then nextPaths[#nextPaths + 1] = parent
+				elseif parent ~= "" then nextPaths[#nextPaths + 1] = prefix end
+				local function under(folder: string, start: string)
+					for _, name in ipairs(last and context.list(folder, false) or {}) do
+						if shown(name, segment) then nextPaths[#nextPaths + 1] = start .. name end
+					end
+					for _, name in ipairs(context.list(folder, true)) do
+						if shown(name, segment) then
+							if not last then nextPaths[#nextPaths + 1] = start .. name end
+							under(start .. name, start .. name .. "/")
+						end
+					end
+					if #nextPaths > MAX_WORDS then bad("pathname expansion exceeds 10000 words") end
+				end
+				under(parent == "" and "." or parent, prefix)
+			elseif not segment:find("[*?%[]") and not segment:find("[@+!]%(") then
 				nextPaths[#nextPaths + 1] = prefix .. segment:gsub("\\(.)", "%1")
 			else
 				for _, name in ipairs(context.list(parent == "" and "." or parent, slash ~= "")) do
-					if (name:sub(1, 1) ~= "." or segment:sub(1, 1) == ".") and Words.matches(segment, name) then
+					if shown(name, segment) and Words.matches(segment, name) then
 						nextPaths[#nextPaths + 1] = prefix .. name
 					end
 				end
@@ -516,7 +617,7 @@ local function paths(field: any, context: any): { string }
 	for _, path in ipairs(current) do
 		if context.exists(path) then result[#result + 1] = path .. (field.text:sub(-1) == "/" and "/" or "") end
 	end
-	if #result == 0 then return { field.text } end -- bash's default nullglob=off
+	if #result == 0 then return options.nullglob and {} or { field.text } end
 	table.sort(result)
 	return result
 end
@@ -557,7 +658,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 					if mode == "regex" then
 						field.patterns[#field.patterns + 1] = protected and c:find("[.*+?{}%[%]^$|()\\]") and "\\" .. c or c
 					else field.patterns[#field.patterns + 1] = protected and quotedChar(c) or c == "\\" and "\\\\" or c end
-					field.magic = field.magic or (not protected and c:find("[*?%[]") ~= nil)
+					field.magic = field.magic or (not protected and c:find("[*?%[(]") ~= nil)
 				end
 			end
 		end
@@ -565,7 +666,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 		local function joined(list: { string }, name: string): string
 			return table.concat(list, name == "*" and (context.vars.IFS or " "):sub(1, 1) or " ")
 		end
-		local function parameter(name: string, index: number?): string?
+		local function parameter(name: string, index: any): string?
 			if index then return Words.element(context, name, index) end
 			if name == "?" then return tostring(context.status()) end
 			if name == "#" then return tostring(#context.args) end
@@ -575,7 +676,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 			return context.vars[name]
 		end
 		-- Every read but ${x-d} and its kin, which exist to ask about an unset name.
-		local function required(name: string, index: number?): string
+		local function required(name: string, index: any): string
 			local value = parameter(name, index)
 			if value == nil and context.nounset then
 				fatal((name:match("^%d") and "$" or "") .. name .. (index and "[" .. index .. "]" or "") .. ": unbound variable")
@@ -587,6 +688,25 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 		end
 		local function number(source: string): number
 			return Words.arithmetic(nested(source, "assignment"), context, 0, context.nounset)
+		end
+		-- What is between the brackets of name[...]: a key as text, or an index.
+		local function place(name: string, source: string): any
+			if context.kinds[name] == "map" then return nested(source, "assignment") end
+			return number(source)
+		end
+		-- ${!x} reads the variable x names. Anything after the name applies to that one.
+		local function followed(expression: string): string
+			local name, rest = expression:match("^!([%a_][%w_]*)(.*)$")
+			if not name then name, rest = expression:match("^!(%d+)(.*)$") end
+			if not name then name, rest = expression:match("^!(#)(.*)$") end
+			if not name or rest == "[@]" or rest == "[*]" or rest == "*" or rest == "@" then return expression end
+			local subscript = rest:match("^%b[]")
+			local target = parameter(name, subscript and place(name, subscript:sub(2, -2)))
+			if not target then fatal(name .. ": invalid indirect expansion") end
+			if not (target:find("^[%a_][%w_]*$") or target:find("^[%a_][%w_]*%b[]$") or target:find("^%d+$")) then
+				fatal(target .. ": invalid variable name")
+			end
+			return target .. rest:sub(#(subscript or "") + 1)
 		end
 		-- The word of ${x:-word} is read in place of the expansion, so its quotes and
 		-- its "$@" make words as they do outside one. `outer` is what to go back to.
@@ -636,14 +756,14 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 				local within = quote == '"' or mode == "heredoc"
 				if variant:sub(i + 1, i + 1) == "{" then
 					after = Syntax.substitutionEnd(variant, i + 2, "}", 1)
-					local expression = variant:sub(i + 2, after - 2)
+					local expression = followed(variant:sub(i + 2, after - 2))
 					local counted = expression:match("^#([%a_][%w_]*)$") or expression:match("^#(%d+)$")
 					-- name[subscript], with # for how many or how long and ! for which.
 					local sigil, array, subscript = expression:match("^([#!]?)([%a_][%w_]*)(%b[])")
 					local every = subscript == "[@]" or subscript == "[*]"
 					local whole = array and expression == sigil .. array .. subscript
 					if sigil == "#" and whole then
-						local at = not every and number(subscript:sub(2, -2)) or 0
+						local at = not every and place(array, subscript:sub(2, -2)) or 0
 						local exists = context.vars[array] ~= nil or context.arrays[array] ~= nil
 						if every and context.nounset and not exists then fatal(array .. ": unbound variable")
 						elseif exists and not Words.index(context, array, at) then fatal(array .. subscript .. ": bad array subscript") end
@@ -651,6 +771,16 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 					elseif sigil == "!" and whole and every then
 						name, words = subscript:sub(2, 2), {}
 						for at, index in ipairs((Words.elements(context, array))) do words[at] = tostring(index) end
+						value = joined(words, name)
+					elseif expression:find("^![%a_][%w_]*[@*]$") then
+						local prefix = expression:sub(2, -2)
+						name, words = expression:sub(-1), {}
+						for _, from in ipairs({ context.vars, context.arrays }) do
+							for variable in pairs(from) do
+								if variable:sub(1, #prefix) == prefix and not table.find(words, variable) then words[#words + 1] = variable end
+							end
+						end
+						table.sort(words)
 						value = joined(words, name)
 					elseif counted then value = tostring(#required(counted))
 					elseif expression == "#@" or expression == "#*" then value = tostring(#context.args)
@@ -664,7 +794,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 						if array and every then
 							name = subscript:sub(2, 2)
 							indices, words = Words.elements(context, array)
-						elseif array then index = number(subscript:sub(2, -2)) end
+						elseif array then index = place(array, subscript:sub(2, -2)) end
 						value = words and joined(words, name) or parameter(name, index)
 						local op, operand = tail:match("^(:?[%-%+%=%?])(.*)$")
 						if tail == "" then value = words and value or required(name, index)
@@ -688,6 +818,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 							local count = colon and number(tail:sub(colon + 2)) or nil
 							if indices then
 								-- By index, which is not by place when some are missing.
+								if context.kinds[array] == "map" then bad("a map has no order to slice: ${" .. expression .. "}") end
 								if count and count < 0 then bad(count .. ": substring expression < 0") end
 								if from < 0 then from += (indices[#indices] or -1) + 1 end
 								local all = words
@@ -713,7 +844,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 						else
 							local unset = value == nil
 							value = words and value or required(name, index)
-							local rewrite = rewriter(tail, nested)
+							local rewrite = rewriter(tail, nested, context.options.extglob)
 							if not rewrite then bad("unsupported parameter expansion: ${" .. expression .. "}") end
 							if words then
 								local rewritten = {}

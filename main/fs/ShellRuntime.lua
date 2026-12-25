@@ -7,7 +7,7 @@ local Builtins = require(script.Parent:WaitForChild("ShellBuiltins"))
 local Runtime = {}
 
 Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit", "set", "shift", "eval",
-	"declare", "typeset", "let", "mapfile", "readarray", "xargs", "tee", "bash", "sh" }
+	"declare", "typeset", "readonly", "shopt", "type", "let", "mapfile", "readarray", "xargs", "tee", "bash", "sh" }
 -- Output is an ordered list of { fd, text } chunks rather than one stdout string
 -- and one stderr string. Two strings cannot record that `echo a; cat missing;
 -- echo b` wrote a, then the error, then b: replaying them stream by stream put
@@ -33,13 +33,20 @@ local function errorResult(err: any): any return result("", 2, "bash: " .. tostr
 -- set's options, by letter and by name. -E is accepted and ignored: it extends
 -- the ERR trap, and there are no traps.
 local OPTIONS = { e = "errexit", u = "nounset", errexit = "errexit", nounset = "nounset", pipefail = "pipefail" }
+-- shopt's, which last a line as well.
+local SHOPTS = { dotglob = true, extglob = true, globstar = true, nullglob = true }
+local KEYWORDS = {}
+for word in ("if then elif else fi for while until do done case esac in function { } ! [[ ]]"):gmatch("%S+") do KEYWORDS[word] = true end
+-- What bash runs from a file, for `type -t`. Everything else here is built in there too.
+local FILES = {}
+for word in ("awk basename bash cat chmod cp curl cut diff dirname du egrep fgrep file find git grep head ln ls mkdir mv rm rmdir sed seq sh shuf sort stat tail tee touch tr tree uniq wc wget which whoami xargs"):gmatch("%S+") do FILES[word] = true end
 -- [[ ]]'s operators, by how their right side is read.
 local MATCHING = { ["="] = true, ["=="] = true, ["!="] = true }
 local ARITHMETIC = { ["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true }
 -- What only means something to the shell it is typed in, so xargs cannot start it.
 local INTERNAL = { cd = true, read = true, export = true, unset = true, ["local"] = true, ["return"] = true,
 	["break"] = true, ["continue"] = true, exit = true, set = true, shift = true, eval = true, command = true,
-	declare = true, typeset = true, let = true, mapfile = true, readarray = true }
+	declare = true, typeset = true, readonly = true, shopt = true, type = true, let = true, mapfile = true, readarray = true }
 local function validName(name: string): boolean return name:match("^[%a_][%w_]*$") ~= nil end
 
 -- POSIX special builtins. A prefix assignment in front of one PERSISTS after the
@@ -78,11 +85,14 @@ end
 -- cwd, so the seed here cannot go stale.
 local function initialState(terminal: any): any
 	return { vars = { HOME = "/", PWD = terminal:pwd() }, exported = { HOME = true, PWD = true },
-		arrays = {}, functions = {}, args = {}, status = 0, locals = {}, options = {} }
+		-- kinds: "map" and "integer", from declare -A and -i. fixed: readonly. fresh: what
+		-- this line has declared.
+		arrays = {}, kinds = {}, fixed = {}, fresh = {},
+		functions = {}, args = {}, status = 0, locals = {}, options = {} }
 end
 
 -- The whole array at once, from a table counted from 0.
-local function setArray(state: any, name: string, values: { [number]: string })
+local function setArray(state: any, name: string, values: { [any]: string })
 	state.vars[name], values[0] = values[0], nil
 	state.arrays[name] = values
 end
@@ -93,7 +103,7 @@ local function described(state: any, name: string): string
 	local out = {}
 	local indices, values = Words.elements(state, name)
 	for at, index in ipairs(indices) do
-		out[at] = "[" .. index .. "]=\"" .. values[at]:gsub('[\\"$`]', "\\%0") .. '"'
+		out[at] = "[" .. (tostring(index):find("^[%w_]+$") and index or Builtins.quote(index)) .. "]=\"" .. values[at]:gsub('[\\"$`]', "\\%0") .. '"'
 	end
 	return name .. "=(" .. table.concat(out, " ") .. ")"
 end
@@ -102,7 +112,8 @@ local function fork(terminal: any): any
 	local child = setmetatable(table.clone(terminal), getmetatable(terminal))
 	local old = terminal.shellState
 	child.shellState = {
-		vars = table.clone(old.vars), arrays = table.clone(old.arrays), exported = table.clone(old.exported), functions = table.clone(old.functions),
+		vars = table.clone(old.vars), arrays = table.clone(old.arrays), kinds = table.clone(old.kinds),
+		fixed = table.clone(old.fixed), fresh = table.clone(old.fresh), exported = table.clone(old.exported), functions = table.clone(old.functions),
 		args = table.clone(old.args), status = old.status, locals = {}, options = table.clone(old.options),
 		name = old.name,
 	}
@@ -157,7 +168,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		api.breathe()
 	end
 	local context = {
-		vars = state.vars, arrays = state.arrays, args = state.args, status = function() return state.status end,
+		vars = state.vars, arrays = state.arrays, kinds = state.kinds, args = state.args, status = function() return state.status end,
 		list = function(path, inside) return api.list(terminal, path, inside) end,
 		exists = function(path) return terminal:resolve(path) ~= nil end,
 	}
@@ -193,7 +204,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		return path
 	end
 	local function attempt(raw: string, mode: string?): { string }
-		context.args, context.nounset = state.args, state.options.nounset
+		context.args, context.nounset, context.options = state.args, state.options.nounset, state.options
 		context.name = state.name
 		local ok, words = pcall(Words.expand, raw, context, mode)
 		if ok then return words end
@@ -225,31 +236,47 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 	local function subscript(source: string): number
 		return tonumber(expand("$((" .. source .. "))", "assignment")[1]) or 0
 	end
+	-- What is between the brackets of name[...]: a map's key as text, or an index.
+	local function place(name: string, source: string): any
+		if state.kinds[name] == "map" then return table.concat(expand(source, "assignment")) end
+		return subscript(source)
+	end
+	-- A value as `name` holds it: worked out first when declare -i says so.
+	local function valued(name: string, value: string): string
+		return state.kinds[name] == "integer" and tostring(subscript(value)) or value
+	end
 	-- Runs something that can end the shell, for the caller to check context.fatal.
-	local function store(name: string, index: number, value: string?)
+	local function store(name: string, index: any, value: string?)
 		local ok, err = pcall(Words.store, state, name, index, value)
-		if ok then return end
-		if type(err) ~= "table" then error(err, 0) end
-		context.fatal = err.fatal
+		if not ok then context.fatal = type(err) == "table" and err.fatal or tostring(err) end
 	end
 	-- The elements of name=( ... ), or of name+=( ... ), which go after what is there.
-	local function elements(name: string, items: { any }, append: boolean?): { [number]: string }
-		local values, at = {}, 0
+	local function elements(name: string, items: { any }, append: boolean?, map: boolean): { [any]: string }
+		local values, at, loose = {}, 0, {}
 		if append then
-			values = table.clone(state.arrays[name] or {}); values[0] = state.vars[name]
-			local indices = Words.elements(state, name)
-			at = (indices[#indices] or -1) + 1
+			values = table.clone(state.arrays[name] or {})
+			if not map then
+				values[0] = state.vars[name]
+				local indices = Words.elements(state, name)
+				at = (indices[#indices] or -1) + 1
+			end
 		end
 		for _, item in ipairs(items) do
-			local place, value = item.raw:match("^(%b[])=(.*)$")
-			if place then
-				at = subscript(place:sub(2, -2))
-				values[at] = table.concat(expand(value, "assignment")); at += 1
+			local key, value = item.raw:match("^(%b[])=(.*)$")
+			if key then
+				key = key:sub(2, -2)
+				local index = map and table.concat(expand(key, "assignment")) or subscript(key)
+				values[index] = table.concat(expand(value, "assignment"))
+				if not map then at = index + 1 end
 			else
-				for _, word in ipairs(expand(item.raw)) do values[at] = word; at += 1 end
+				for _, word in ipairs(expand(item.raw)) do
+					if map then loose[#loose + 1] = word else values[at] = word; at += 1 end
+				end
 			end
 			if context.fatal then break end
 		end
+		-- A map takes `key value key value` too.
+		for index = 1, #loose, 2 do values[loose[index]] = loose[index + 1] or "" end
 		return values
 	end
 	local builtin
@@ -384,78 +411,134 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			end
 			return result("", value == 0 and 1 or 0)
 		end
-		if cmd == "declare" or cmd == "typeset" then
-			local at, exporting, global, show = 2, false, false, false
-			while argv[at] and argv[at]:find("^%-.") do
-				local letters = argv[at]:sub(2); at += 1
-				if letters == "-" then break end
-				for letter in letters:gmatch(".") do
-					if letter == "x" then exporting = true elseif letter == "g" then global = true
-					elseif letter == "p" then show = true
-					elseif letter ~= "a" then
-						-- Ends the line: what follows would run on a variable of another kind,
-						-- and every key of an array without its -A is element 0.
-						local r = errorResult(cmd .. ": -" .. letter .. " is not supported, so nothing after it ran; -a, -g, -p and -x are")
+		if Syntax.DECLARES[cmd] then
+			local letters, at = {}, 2
+			while argv[at] and argv[at]:find("^[-+].") do
+				local word = argv[at]; at += 1
+				if word == "--" then break end
+				for letter in word:sub(2):gmatch(".") do
+					if word:sub(1, 1) == "+" or not ("aAgiprx"):find(letter, 1, true) then
+						-- Ends the line: what follows would run on a variable of another kind.
+						local r = errorResult(cmd .. ": " .. word:sub(1, 1) .. letter
+							.. " is not supported, so nothing after it ran; -a, -A, -g, -i, -p, -r and -x are")
 						r.flow = "exit"; return r
 					end
+					letters[letter] = true
 				end
 			end
-			if show then
+			if cmd == "local" and #state.locals == 0 then return errorResult("local: only valid in a function") end
+			if #argv < at then
+				local lines = {}
+				for name in pairs(cmd == "local" and state.locals[#state.locals] or cmd == "readonly" and state.fixed
+					or (cmd == "export" or letters.x) and state.exported or state.vars) do
+					lines[#lines + 1] = cmd .. " " .. described(state, name)
+				end
+				table.sort(lines); return result(#lines > 0 and table.concat(lines, "\n") .. "\n" or "")
+			end
+			if letters.p then
 				local lines, r = {}, result()
 				for index = at, #argv do
 					local name = argv[index]
 					if state.vars[name] == nil and not state.arrays[name] then
 						emit(r.parts, 2, "bash: " .. cmd .. ": " .. name .. ": not found\n", budget); r.code = 1; continue
 					end
-					lines[#lines + 1] = "declare -" .. (state.arrays[name] and "a" or state.exported[name] and "x" or "-") .. " "
-						.. (state.arrays[name] and described(state, name) or name .. '="' .. state.vars[name]:gsub('[\\"$`]', "\\%0") .. '"')
+					local kind = state.kinds[name] == "map" and "A" or state.arrays[name] and "a" or state.kinds[name] and "i"
+						or state.exported[name] and "x" or "-"
+					lines[#lines + 1] = "declare -" .. kind .. " " .. (state.arrays[name] and described(state, name)
+						or name .. '="' .. state.vars[name]:gsub('[\\"$`]', "\\%0") .. '"')
 				end
-				if #argv < at then return errorResult(cmd .. ": -p requires a name") end
 				if #lines > 0 then emit(r.parts, 1, table.concat(lines, "\n") .. "\n", budget) end
 				return r
 			end
-			if #argv < at then return errorResult(cmd .. ": requires a name; `set` lists every variable") end
-			-- In a function it is local; anywhere else it only sets what it is given.
-			if #state.locals > 0 and not global then
-				local answer = builtin({ "local", table.unpack(argv, at) }, stream)
-				if answer.code ~= 0 then return answer end
-			end
+			-- In a function declare is local too; anywhere else it only sets what it is given.
+			local scope = (cmd == "local" or cmd ~= "export" and cmd ~= "readonly" and not letters.g)
+				and state.locals[#state.locals] or nil
 			for index = at, #argv do
 				local name, value = argv[index]:match("^([%a_][%w_]*)=(.*)$")
 				name = name or argv[index]
 				if not validName(name) then return errorResult(cmd .. ": invalid variable " .. name) end
-				if value then state.vars[name] = value end
-				if exporting then state.exported[name] = true end
-			end
-			return result()
-		end
-		if cmd == "export" or cmd == "local" then
-			local start = 2
-			if cmd == "local" and argv[start] == "-a" then start += 1 end
-			if argv[start] == "--" then start += 1 end
-			if cmd == "local" and #state.locals == 0 then return errorResult("local: only valid in a function") end
-			if #argv < start then
-				local lines = {}
-				for name in pairs(cmd == "export" and state.exported or state.locals[#state.locals]) do
-					lines[#lines + 1] = cmd .. " " .. name .. "=" .. Builtins.quote(state.vars[name] or "")
-				end
-				table.sort(lines); return result(#lines > 0 and table.concat(lines, "\n") .. "\n" or "")
-			end
-			for at = start, #argv do
-				local name, value = argv[at]:match("^([%a_][%w_]*)=(.*)$")
-				name = name or argv[at]
-				if not validName(name) then return errorResult(cmd .. ": invalid variable " .. name) end
-				if cmd == "local" then
-					local scope = state.locals[#state.locals]
-					if scope[name] == nil then scope[name] = { state.vars[name], state.exported[name], state.arrays[name] } end
+				if state.fixed[name] then return result("", 1, "bash: " .. cmd .. ": " .. name .. ": readonly variable\n") end
+				if scope then
+					if scope[name] == nil then
+						scope[name] = { state.vars[name], state.exported[name], state.arrays[name], state.kinds[name], state.fixed[name] }
+					end
 					-- `local X` DECLARES X unset for the function, it does not leave the
 					-- caller's value showing. Without this `local count` read the outer
 					-- count and a function that meant to start from nothing did not.
-					state.vars[name], state.arrays[name] = nil, nil
-				else state.exported[name] = true end
-				if value ~= nil then state.vars[name] = value end
+					state.vars[name], state.arrays[name], state.kinds[name] = nil, nil, nil
+				elseif (letters.A or letters.a) and not state.fresh[name] then
+					-- Variables outlive a line here and a script does not expect that: the
+					-- counts of its last run are not where `declare -A counts` starts.
+					state.vars[name], state.arrays[name], state.kinds[name] = nil, nil, nil
+				end
+				state.fresh[name] = true
+				if letters.A or letters.a then
+					local kind = letters.A and "map" or nil
+					if state.arrays[name] and state.kinds[name] ~= kind then
+						return result("", 1, "bash: " .. cmd .. ": " .. name .. ": cannot convert one kind of array to the other\n")
+					end
+					state.kinds[name], state.arrays[name] = kind, state.arrays[name] or {}
+				elseif letters.i then state.kinds[name] = "integer" end
+				if value ~= nil then
+					value = valued(name, value)
+					if context.fatal then return fatal() end
+					state.vars[name] = value
+				end
+				if cmd == "export" or letters.x then state.exported[name] = true end
+				if cmd == "readonly" or letters.r then state.fixed[name] = true end
 			end
 			return result()
+		end
+		if cmd == "shopt" then
+			local set, quiet, at = nil, false, 2
+			while argv[at] and argv[at]:find("^%-.") do
+				for letter in argv[at]:sub(2):gmatch(".") do
+					if letter == "s" or letter == "u" then set = letter == "s" elseif letter == "q" then quiet = true
+					else return errorResult("shopt: unsupported option -" .. letter) end
+				end
+				at += 1
+			end
+			local names, lines, code = {}, {}, 0
+			table.move(argv, at, #argv, 1, names)
+			if #names == 0 then for name in pairs(SHOPTS) do names[#names + 1] = name end; table.sort(names) end
+			for _, name in ipairs(names) do
+				if not SHOPTS[name] then
+					local r = errorResult("shopt: " .. name .. " is not supported, so nothing after it ran; dotglob, extglob, globstar and nullglob are")
+					r.flow = "exit"; return r
+				end
+				if set ~= nil and #argv >= at then state.options[name] = set or nil
+				else
+					if not state.options[name] then code = 1 end
+					if not quiet then lines[#lines + 1] = string.format("%-20s\t%s\n", name, state.options[name] and "on" or "off") end
+				end
+			end
+			return result(table.concat(lines), #argv >= at and code or 0)
+		end
+		if cmd == "type" then
+			local word, at = false, 2
+			while argv[at] and argv[at]:find("^%-.") do
+				for letter in argv[at]:sub(2):gmatch(".") do
+					if letter == "t" then word = true
+					elseif not letter:find("[apPf]") then return errorResult("type: unsupported option -" .. letter) end
+				end
+				at += 1
+			end
+			local r = result()
+			for index = at, #argv do
+				local name = argv[index]
+				local kind = KEYWORDS[name] and "keyword" or state.functions[name] and "function" or nil
+				if not kind and api.command(terminal, { "command", "-v", name }, nil, stream).code == 0 then
+					kind = FILES[name] and "file" or "builtin"
+				end
+				if not kind then
+					r.code = 1
+					if not word then emit(r.parts, 2, "bash: type: " .. name .. ": not found\n", budget) end
+				elseif word then emit(r.parts, 1, kind .. "\n", budget)
+				else
+					emit(r.parts, 1, name .. " is a " .. (kind == "keyword" and "shell keyword" or kind == "function" and kind or "shell builtin") .. "\n", budget)
+				end
+			end
+			return r
 		end
 		if cmd == "set" then
 			if #argv == 1 then
@@ -575,7 +658,8 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			for variable in pairs(inner.vars) do
 				if not inner.exported[variable] or inner.arrays[variable] then inner.vars[variable] = nil end
 			end
-			inner.arrays, inner.functions, inner.locals, inner.options = {}, {}, {}, options
+			inner.arrays, inner.kinds, inner.fixed, inner.fresh = {}, {}, {}, {}
+			inner.functions, inner.locals, inner.options = {}, {}, options
 			inner.name, inner.args = name, table.move(argv, at + 1, #argv, 1, {})
 			return contained(execute(list, child, api, budget, input, depth + 1, false))
 		end
@@ -621,19 +705,20 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			local start, functions = 2, false
 			if argv[start] == "-f" then functions = true; start += 1 elseif argv[start] == "-v" or argv[start] == "--" then start += 1 end
 			for at = start, #argv do
-				local name, place = argv[at], nil
+				local name, key = argv[at], nil
 				if not functions then
-					name, place = argv[at]:match("^([%a_][%w_]*)(%b[])$")
+					name, key = argv[at]:match("^([%a_][%w_]*)(%b[])$")
 					name = name or argv[at]
 				end
 				if not validName(name) then return errorResult("unset: invalid name " .. name) end
 				if functions then state.functions[name] = nil
-				elseif place and place ~= "[@]" and place ~= "[*]" then
-					local index = Words.index(state, name, subscript(place:sub(2, -2)))
+				elseif state.fixed[name] then return result("", 1, "bash: unset: " .. name .. ": cannot unset: readonly variable\n")
+				elseif key and key ~= "[@]" and key ~= "[*]" then
+					local index = Words.index(state, name, place(name, key:sub(2, -2)))
 					if context.fatal then return fatal() end
-					if not index then return result("", 1, "bash: unset: " .. place .. ": bad array subscript\n") end
-					Words.store(state, name, index, nil)
-				else state.vars[name], state.exported[name], state.arrays[name] = nil, nil, nil end
+					if not index then return result("", 1, "bash: unset: " .. key .. ": bad array subscript\n") end
+					if Words.element(state, name, index) ~= nil then Words.store(state, name, index, nil) end
+				else state.vars[name], state.exported[name], state.arrays[name], state.kinds[name] = nil, nil, nil, nil end
 			end
 			return result()
 		end
@@ -690,7 +775,9 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			local name, _, append = nil, nil, nil
 			if Syntax.DECLARES[argv[1]] then name, _, append = Syntax.assignment(word.raw) end
 			if word.items then
-				declared[#declared + 1] = { name = name, values = elements(name, word.items, append) }
+				local map = state.kinds[name] == "map"
+				for index = 2, #argv do map = map or argv[index]:find("^%-%a*A") ~= nil end
+				declared[#declared + 1] = { name = name, values = elements(name, word.items, append, map) }
 				argv[#argv + 1] = name
 			else
 				for _, value in ipairs(expand(word.raw, name and "assignment" or nil)) do argv[#argv + 1] = value end
@@ -705,13 +792,18 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 					saved[assignment.name] = { state.vars[assignment.name], state.arrays[assignment.name] }
 				end
 				local name = assignment.name
-				if assignment.items then
-					local values = elements(name, assignment.items, assignment.append)
+				local kind = state.kinds[name]
+				if state.fixed[name] then context.fatal = name .. ": readonly variable"
+				elseif assignment.items then
+					local values = elements(name, assignment.items, assignment.append, kind == "map")
 					if not context.fatal then setArray(state, name, values) end
 				else
-					local index = assignment.place and subscript(assignment.place) or 0
-					local value = table.concat(expand(assignment.raw, "assignment"))
-					if assignment.append then value = (Words.element(state, name, index) or "") .. value end
+					local index = assignment.place and place(name, assignment.place) or kind == "map" and "0" or 0
+					local value = valued(name, table.concat(expand(assignment.raw, "assignment")))
+					if assignment.append then
+						local old = Words.element(state, name, index) or ""
+						value = kind == "integer" and tostring((tonumber(old) or 0) + (tonumber(value) or 0)) or old .. value
+					end
 					if not context.fatal then store(name, index, value) end
 				end
 				if context.fatal then return fatal() end
@@ -726,7 +818,10 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 				state.args = {}; table.move(argv, 2, #argv, 1, state.args)
 				state.locals[#state.locals + 1] = scope
 				local ran, answer = pcall(runNode, fn, stream)
-				for name, old in pairs(scope) do state.vars[name], state.exported[name], state.arrays[name] = old[1], old[2], old[3] end
+				for name, old in pairs(scope) do
+					state.vars[name], state.exported[name], state.arrays[name] = old[1], old[2], old[3]
+					state.kinds[name], state.fixed[name] = old[4], old[5]
+				end
 				table.remove(state.locals); state.args = oldArgs
 				if not ran then error(answer, 0) end
 				if answer.flow == "return" then answer.flow = nil end
@@ -771,9 +866,9 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		local left, right = argv[2], argv[3]
 		if op == "-n" or op == "-z" then return (left == "") == (op == "-z") and 0 or 1 end
 		if op == "-v" then
-			local name, place = left:match("^([%a_][%w_]*)(%b[])$")
-			if place == "[@]" or place == "[*]" then return #Words.elements(state, name) > 0 and 0 or 1 end
-			return Words.element(state, name or left, place and subscript(place:sub(2, -2)) or 0) ~= nil and 0 or 1
+			local name, key = left:match("^([%a_][%w_]*)(%b[])$")
+			if key == "[@]" or key == "[*]" then return #Words.elements(state, name) > 0 and 0 or 1 end
+			return Words.element(state, name or left, key and place(name, key:sub(2, -2)) or 0) ~= nil and 0 or 1
 		end
 		if MATCHING[op] then return Words.matches(right, left) == (op ~= "!=") and 0 or 1 end
 		if op == "<" then return left < right and 0 or 1 elseif op == ">" then return left > right and 0 or 1 end
@@ -1081,11 +1176,11 @@ function Runtime.run(terminal: any, line: string?, api: any): (string, number)
 	-- later line at its first empty grep. Put back after, because find -exec runs
 	-- a line inside a line.
 	local state = terminal.shellState
-	local options, files = state.options, terminal.files
-	state.options = {}
+	local options, files, fixed, fresh = state.options, terminal.files, state.fixed, state.fresh
+	state.options, state.fixed, state.fresh = {}, {}, {}
 	local ran, answer = pcall(execute, ast, terminal, api, { steps = 10000, bytes = 0, limit = 4000000 },
 		{ text = "", at = 1 }, 0, false)
-	state.options, terminal.files = options, files
+	state.options, terminal.files, state.fixed, state.fresh = options, files, fixed, fresh
 	if not ran then terminal.shellState.status = 2; return "bash: " .. tostring(answer), 2 end
 	terminal.shellState.status = answer.code
 	local pieces = {}
