@@ -60,6 +60,25 @@ function Builtins.escapes(text: string, percentB: boolean?): (string, boolean, s
 	return table.concat(out), false, diagnostic, status
 end
 
+-- The body of a $'...': printf's escapes, plus the quotes, \? and \cX. Bash
+-- strings cannot hold a NUL, so one ends the text there.
+function Builtins.ansi(body: string): string
+	local out, at = {}, 1
+	while at <= #body do
+		local c, after = body:sub(at, at), body:sub(at + 1, at + 1)
+		if c ~= "\\" then out[#out + 1] = c; at += 1
+		elseif after ~= "" and after:find("['\"?]") then out[#out + 1] = after; at += 2
+		elseif after == "c" and at + 2 <= #body then
+			out[#out + 1] = string.char(bit32.band(body:byte(at + 2), 31)); at += 3
+		else
+			local value, finish = escape(body, at)
+			out[#out + 1] = value; at = finish
+		end
+	end
+	local text = table.concat(out)
+	return text:sub(1, (text:find("\0", 1, true) or #text + 1) - 1)
+end
+
 function Builtins.quote(value: string): string
 	if value ~= "" and not value:find("[^%w_./%-]") then return value end
 	return "'" .. value:gsub("'", "'\\''") .. "'"

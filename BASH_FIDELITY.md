@@ -58,7 +58,7 @@ table is pinned by a test — see **Verification**.
 | Area | Detail |
 |---|---|
 | Grammar | `if/elif/else/fi`, `case/esac`, `for`, `while`, `until`, `{ }`, `( )`, `name() { }` and `function name { }`, `!`, `&&`/`\|\|`/`;`, pipelines. Compound commands take redirections and feed pipes. |
-| Quoting | Only `$ " \ \`` escape inside double quotes; single quotes are literal. Matches bash exactly. |
+| Quoting | Only `$ " \ \`` escape inside double quotes; single quotes are literal; `$'...'` decodes `\n \t \e \xHH \nnn \uHHHH \cX` and the rest. Matches bash exactly. |
 | Expansion order | Brace, then tilde, then parameter/command/arithmetic, then field splitting on `IFS`, then pathname. Values are never re-lexed. |
 | Parameters | `$1 $# $@ $* $?`, `${x}`, `${#x}`, `${x-d} ${x:-d} ${x=d} ${x:=d} ${x+s} ${x:+s} ${x?m} ${x:?m}`, `${x#p} ${x##p} ${x%p} ${x%%p}`, `${x/p/r} ${x//p/r} ${x/#p/r} ${x/%p/r}`, `${x:off:len}`, `${x^} ${x^^} ${x,} ${x,,}`, each on `$@` too. An unquoted `&` in a replacement is the matched text, as in bash 5.2 and later. Lengths and offsets count bytes, as under `LC_ALL=C`. `"$@"` expands to one word per argument and to nothing when empty. |
 | `set` | `-e`, `-u`, `-o pipefail`, the long names, bundles like `-euo pipefail`, `+` to turn off, and `set -- args`. `-e` has bash's exemptions: a condition, the left of `&&`/`\|\|`, anything after `!`, a brace group ending in a failed `&&`, and command substitutions. |
@@ -164,10 +164,10 @@ Digit runs compare as numbers, so `v1.9` sorts before `v1.10` and `Part9` before
 suffixes aside, and this does not, so `a1` against `a-1` can come out the other
 way round. Every other `sort` key matched GNU over 480 random commands.
 
-### 3.4 `$'...'` is not quoting here
+### 3.4 Quotes inside an unquoted `${x:-"a b"}` do not hold
 
-`echo $'a\tb'` prints `$a\tb`: the `$` stays and the escapes are left alone, with
-no error. `printf` and `echo -e` do turn escapes into characters.
+The default is one word in bash and two here, and `${1+"$@"}` splits arguments
+that contain spaces. Quoting the whole expansion, `"${x:-a b}"`, is right in both.
 
 ### Closed
 
@@ -210,6 +210,7 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `sed 'p;s/a/b/'` printed the changed line first; `/a/,2p` from past line 2 ran to the end of the file | `p`, `=`, `i` and `c` print as they run; a range whose end has passed is one line |
 | `sed '3i\    return x;'` lost the indentation and the `;`, so `sed -i` inserted damaged code | text after `a\`, `i\`, `c\` keeps its leading blanks, runs to the end of the line and continues past a trailing backslash |
 | `s/a;b/c/` and `/a;/d` were refused, and `1d # note; d` ran the comment | a script is cut where its commands end, not at every `;`; several `-e` are one script |
+| `$'a\tb'` printed `$a\tb`, and `$'it\'s'` was an unterminated quote | decoded, and quoted like any other string |
 | `set` was an unknown command, so a script carried on without its `-e` | supported; an option it lacks ends the line |
 | `x=$1` as the first command of a function read the caller's `$1` | reads the function's |
 | `${x?message}` threw away what the line had already printed, and ended the caller from inside a subshell | exits that shell with 1, output kept |
@@ -632,7 +633,7 @@ incrementing — are fixed and pinned against real bash.
   editor's reading, and the one a model asking "how long is this file" wants.
 - **§3.3** `sort -V` agrees with GNU on ordinary version numbers, not on every
   mix of letters and punctuation.
-- **§3.4** `$'...'` prints as written.
+- **§3.4** an unquoted `${x:-"a b"}` splits at the space.
 
 The security property worth stating separately, because it is not a fidelity
 question: **expansion output never re-enters the lexer.** An instance named
@@ -666,7 +667,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, and `sort` and `sed` on stdin | 138 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, and `sort` and `sed` on stdin | 142 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

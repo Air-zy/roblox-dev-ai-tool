@@ -2,6 +2,7 @@
 -- Expansion happens on parsed words, immediately before execution. Values never
 -- go back through the lexer, so a filename containing ';' cannot become code.
 local Syntax = require(script.Parent:WaitForChild("ShellSyntax"))
+local Builtins = require(script.Parent:WaitForChild("ShellBuiltins"))
 local Words = {}
 local MAX_WORDS, MAX_BYTES = 10000, 1000000
 local function bad(message: string): never error(message, 0) end
@@ -306,6 +307,7 @@ local function delimiter(text: string): number?
 			if c == "'" then quote = nil end
 			i += 1
 		elseif c == "\\" then i += 2
+		elseif pair == "$'" and not quote then i = Syntax.ansiQuote(text, i)
 		elseif pair == "${" then i = Syntax.substitutionEnd(text, i + 2, "}", 1)
 		elseif pair == "$(" then i = Syntax.substitutionEnd(text, i + 2, ")", 1)
 		elseif c == "`" then i = Syntax.substitutionEnd(text, i + 1, "`", 1)
@@ -375,11 +377,13 @@ local function braces(raw: string, depth: number): { string }
 	while i <= #raw do
 		local c = raw:sub(i, i)
 		if c == "\\" then i += 2; continue end
-		if quote then if c == quote then quote = nil end
+		-- Skipped inside double quotes too: a quote in there is not the word's own.
+		if quote ~= "'" and raw:sub(i, i + 1) == "$(" then i = Syntax.substitutionEnd(raw, i + 2, ")", 1); continue
+		elseif quote ~= "'" and raw:sub(i, i + 1) == "${" then i = Syntax.substitutionEnd(raw, i + 2, "}", 1); continue
+		elseif quote ~= "'" and c == "`" then i = Syntax.substitutionEnd(raw, i + 1, "`", 1); continue
+		elseif quote then if c == quote then quote = nil end
+		elseif raw:sub(i, i + 1) == "$'" then i = Syntax.ansiQuote(raw, i); continue
 		elseif c == "'" or c == '"' then quote = c
-		elseif raw:sub(i, i + 1) == "$(" then i = Syntax.substitutionEnd(raw, i + 2, ")", 1); continue
-		elseif raw:sub(i, i + 1) == "${" then i = Syntax.substitutionEnd(raw, i + 2, "}", 1); continue
-		elseif c == "`" then i = Syntax.substitutionEnd(raw, i + 1, "`", 1); continue
 		elseif c == "{" then level += 1; if level == 1 then open = i; commas = {} end
 		elseif c == "," and level == 1 then commas[#commas + 1] = i
 		elseif c == "}" and level > 0 then
@@ -525,6 +529,11 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 					i += 2
 				else append(c, protected); i += 1 end
 			elseif mode ~= "heredoc" and c == quote then quote = nil; i += 1
+			elseif mode ~= "heredoc" and not quote and variant:sub(i, i + 1) == "$'" then
+				local after, body = Syntax.ansiQuote(variant, i)
+				append(Builtins.ansi(body), true); field.keep = true; i = after
+			-- $"..." asks for a translation, and there are none: the $ just goes.
+			elseif mode ~= "heredoc" and not quote and variant:sub(i, i + 1) == '$"' then i += 1
 			elseif mode ~= "heredoc" and not quote and (c == "'" or c == '"') then quote = c; field.keep = true; i += 1
 			elseif quote ~= "'" and variant:sub(i, i + 2) == "$((" then
 				local after = Syntax.substitutionEnd(variant, i + 2, ")", 1)

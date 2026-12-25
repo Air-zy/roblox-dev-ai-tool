@@ -3,11 +3,25 @@
 -- parsers. Words retain their original spelling until the command executes.
 -- Parsing an entire list before executing it prevents a missing fi/done/brace
 -- from applying half a command. Expansion never produces grammar tokens.
+local Builtins = require(script.Parent:WaitForChild("ShellBuiltins"))
 local Syntax = {}
 
 local function bad(message: string): never
 	error(message, 0)
 end
+
+-- The position after a $'...' starting at `at`, and its undecoded body. \' does not
+-- close one, which is what sets it apart from a plain single quote.
+local function ansiQuote(text: string, at: number): (number, string)
+	local i = at + 2
+	while i <= #text do
+		local c = text:sub(i, i)
+		if c == "'" then return i + 1, text:sub(at + 2, i - 1) end
+		i += c == "\\" and 2 or 1
+	end
+	bad("unterminated $' quote")
+end
+Syntax.ansiQuote = ansiQuote
 
 -- Skip a substitution while lexing a word. Quotes inside $(...) belong to the
 -- inner command, not the surrounding word. Recursing handles "$(echo "$(pwd)")".
@@ -19,6 +33,7 @@ local function substitutionEnd(text: string, at: number, ending: string, depth: 
 		local c = text:sub(i, i)
 		if c == "\\" then i += 2
 		elseif ending == "`" and c == "`" then return i + 1
+		elseif text:sub(i, i + 1) == "$'" then i = ansiQuote(text, i)
 		elseif c == "'" then
 			local close = text:find("'", i + 1, true)
 			if not close then bad("unterminated ' quote") end
@@ -60,6 +75,9 @@ function Syntax.literal(raw: string): string
 				i += 2
 			else out[#out + 1] = c; i += 1 end
 		elseif c == quote then quote = nil; i += 1
+		elseif not quote and raw:sub(i, i + 1) == "$'" then
+			local after, body = ansiQuote(raw, i)
+			out[#out + 1] = Builtins.ansi(body); i = after
 		elseif not quote and (c == '"' or c == "'") then quote = c; i += 1
 		else out[#out + 1] = c; i += 1 end
 	end
@@ -79,6 +97,7 @@ function scanWord(text: string, start: number): number
 			i = substitutionEnd(text, i + 2, "}", 1)
 		elseif quote ~= "'" and c == "`" then i = substitutionEnd(text, i + 1, "`", 1)
 		elseif quote then if c == quote then quote = nil end; i += 1
+		elseif text:sub(i, i + 1) == "$'" then i = ansiQuote(text, i)
 		elseif c == "'" or c == '"' then quote = c; i += 1
 		elseif c:match("[%s;|&<>()]") then break
 		else i += 1 end

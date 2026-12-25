@@ -143,4 +143,9 @@ export default [
   '{ set -u; case ${x%a} in *) echo no;; esac; echo no; } 2>/dev/null',
   '{ set -u; echo ${#x}; echo no; } 2>/dev/null',
   '{ (echo ${x?bad}; echo no); echo "$?"; echo ${x:?bad}; echo no; } 2>/dev/null',
+  // $'...'
+  'printf \'<%s>\' $\'a\\tb\' $\'it\\\'s\' $\'q\\"\\\\\\\\\' x$\'y z\'w $\'\'; x=$\'l1\\nl2\'; echo "$x"; echo "$\'no\\t\'"; echo \'$"x\' $"hi there"',
+  'x=$\'a\\nb\'; echo "${x//$\'\\n\'/,}" ${x//$\'\\n\'/,} "${x%$\'\\nb\'}"; IFS=$\'\\n\'; for i in $\'a b\\nc\' $x; do echo "<$i>"; done',
+  'echo $\'\\x41\\101\\u0041\\e[0m\\cA\\?\\q\\a\' $\'a\\0b\'; case $\'a*\' in $\'a*\') echo lit;; esac; case ab in $\'a*\') echo no;; *) echo quoted;; esac',
+  'echo $\'a}b\' "$(echo $\'c)\\\'d\')" `echo $\'e\'` {$\'x,y\',z} "${x-$(echo $\'"\')}"{1,2} $\'a;b\' $\'#c\' $\'d|e\'; f() { local b=$\'p\\tq r\'; echo "$b"; }; f; printf \'a\\tb\\n\' | tr $\'\\t\' $\'\\\'\'',
 ];
