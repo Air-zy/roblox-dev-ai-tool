@@ -35,13 +35,13 @@ design spliced `$(...)` into the raw text *before* tokenizing, which is why it
 had to refuse any substitution output containing `; | & ' " \` — that whole
 class of refusal is gone with the design that caused it.
 
-**56 commands**, from `help`:
+**59 commands**, from `help`:
 
 ```
-: [ awk basename break cat cd chmod command continue cp curl cut diff dirname du
-echo egrep exit export false fgrep file find git grep head help ln local ls
-mkdir mv printf pwd read return rm rmdir sed seq set sort stat tail test touch tr
-tree true uniq unset wc wget which whoami
+: [ awk basename break cat cd chmod command continue cp curl cut diff dirname
+du echo egrep eval exit export false fgrep file find git grep head help ln
+local ls mkdir mv printf pwd read return rm rmdir sed seq set shift shuf sort
+stat tail test touch tr tree true uniq unset wc wget which whoami
 ```
 
 Not a filesystem underneath — a DataModel. A "file" is a `LuaSourceContainer`
@@ -63,6 +63,7 @@ table is pinned by a test — see **Verification**.
 | Parameters | `$1 $# $@ $* $?`, `${x}`, `${#x}`, `${x-d} ${x:-d} ${x=d} ${x:=d} ${x+s} ${x:+s} ${x?m} ${x:?m}`, `${x#p} ${x##p} ${x%p} ${x%%p}`, `${x/p/r} ${x//p/r} ${x/#p/r} ${x/%p/r}`, `${x:off:len}`, `${x^} ${x^^} ${x,} ${x,,}`, each on `$@` too. An unquoted `&` in a replacement is the matched text, as in bash 5.2 and later. Lengths and offsets count bytes, as under `LC_ALL=C`. `"$@"` expands to one word per argument and to nothing when empty. |
 | `[[ ]]` | `! ( ) && \|\|` with bash's precedence, evaluated lazily. `==`/`!=` match a pattern whose quoted parts are literal, `=~` an ERE likewise, `<`/`>` compare text, `-eq` and its kin take arithmetic. `-n -z -v` and the file tests of `[`. A match fills `BASH_REMATCH`, read as `${BASH_REMATCH[n]}`, `[@]`, `[*]` and `${#…}`. |
 | Process substitution | `<(cmd)` is a `/dev/fd/N` file for the statement it is in, read by every command that takes a path and by `< <(cmd)`. Its status is dropped, its output is not cut, and nothing can write to it. It can be read twice, where bash's pipe is empty the second time. |
+| `-` | Piped input, for every command that takes a path. Nothing can write to it. |
 | `set` | `-e`, `-u`, `-o pipefail`, the long names, bundles like `-euo pipefail`, `+` to turn off, and `set -- args`. `-e` has bash's exemptions: a condition, the left of `&&`/`\|\|`, anything after `!`, a brace group ending in a failed `&&`, and command substitutions. |
 | Arithmetic | Own integer parser, not Luau execution. bash precedence including `**` right-associative, C truncation on `/` and `%`, `&& \|\| ?:` short-circuit (so `$((0 && 1/0))` is 0, not a division error). Exact to ±(2^53−1). |
 | Globbing | `*`, `?`, `[a-z]`, `[!x]`, `[[:alpha:]]`, across multiple path segments. Dotfiles need an explicit leading dot. Unmatched patterns pass through untouched (nullglob off). Matching is dynamic-programming, so `*a*a*a*` cannot backtrack exponentially. |
@@ -175,10 +176,10 @@ The regex engine backtracks, so `[[ abcd =~ ab|abcd ]]` leaves `ab` in
 `BASH_REMATCH` where POSIX has `abcd`; `grep -o` and `sed s///` are the same.
 Whether a line matches is unaffected.
 
-### 3.5 `grep --include=Main` matches part of a name
+### 3.5 `tree -P` and `-I` match part of a name
 
-Without a wildcard, `--include` and `--exclude` match any name containing the
-text, in either case, where GNU wants the whole name. With one they are globs.
+Without a wildcard, `tree -I Test` hides every name containing the text, in either
+case, where GNU wants the whole name. `a|b` is not read as two patterns.
 
 ### 3.6 `$@` in two corners
 
@@ -231,6 +232,10 @@ the fixes are old enough now that the reasoning lives in the code comments.
 | `grep -n` put a space after the number (`2:   x` for `2:  x`), so a line copied from it had the wrong indentation | GNU's `2:  x` |
 | `head`, `tail`, `sort`, `uniq`, `shuf`, `cut`, `sed` and `grep` dropped a last line that was empty, into files too | every line carries its own newline |
 | `cat -n f; echo x` glued `x` to the last line; `find -exec cat` put a blank line between files, `find -exec grep` a "no matches" | output is the command's bytes and nothing else |
+| `while read f; do grep x "$f"; done` stopped after one file: `grep`, `cat`, `sed` and the rest used up the loop's input even when given a file | only a command that read it does |
+| `grep --include=Main.luau` also matched `MyMain.luau`, in any case, and only the last `--include` counted | the whole name, any number of them |
+| `tr -cd '[:print:]'` deleted everything and `[:blank:]` was read as letters; `tr -s a b` took `b` for a file | both classes, and two sets with `-s` |
+| `cat -n x y` numbered each file from 1 | one stream |
 | `sed s/a/b/ x y` put `head`'s `==> x <==` between files and restarted line numbers and `$` in each | one stream, as GNU; `-i` and `-s` still go file by file |
 | `find -name '[ab]*'` and `'a\*'` read the bracket and the backslash as text and found nothing | the shell's own glob matcher |
 | `${x:-"a b"}` split at the space, `${1+"$@"}` split arguments, and `"${x:-'a'}"` lost its quotes | the word is read in place, with its own quoting |
@@ -359,7 +364,6 @@ is the one handler that can report output and an error together (see
 - Extended globs, `@(a|b)`, `?(x)`: `[[ $f == *.lua || $f == *.luau ]]` does it.
 - `>(cmd)`.
 - `tee`.
-- `eval`.
 - Base-N arithmetic literals: `$((2#101))`, `$((16#ff))`. Decimal, `0x` and
   leading-`0` octal all work.
 - Arithmetic is exact to ±(2^53−1) and errors past it, while `printf %d` carries
@@ -661,7 +665,7 @@ incrementing — are fixed and pinned against real bash.
 - **§3.3** `sort -V` agrees with GNU on ordinary version numbers, not on every
   mix of letters and punctuation.
 - **§3.4** `a|ab` matches `a`, not the longest branch.
-- **§3.5** `grep --include` with no wildcard matches part of a name.
+- **§3.5** `tree -P`/`-I` with no wildcard match part of a name.
 - **§3.6** `"${@:+x}"` with no arguments, and `${x:-$@}` under a custom `IFS`.
 
 The security property worth stating separately, because it is not a fidelity
@@ -696,7 +700,7 @@ node tests/run.mjs <path-to-luau> <path-to-bash>
 | What | How | Count |
 |---|---|---|
 | `printf` | every vector passed as argv to a real Bash `printf` builtin, compared byte for byte including NUL, and on success/failure | 56 |
-| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 171 |
+| Shell language | every case run through `bash --noprofile --norc`, comparing stdout **and** numeric exit status: quoting, expansion, arithmetic, `if`/`case`/loops, functions, `local`, forks, `read`/`IFS`, stream ordering under `2>&1`, `set`, `[[ ]]`, `<(cmd)`, and `sort`, `sed` and `grep -n` | 185 |
 | awk | every vector run through a real gawk under `LC_ALL=C`, argv passed NUL-separated so MSYS cannot re-parse it, comparing stdout byte for byte **and** the exit status: fields, `RS`, patterns and ranges, strnum comparison, number formatting, printf, every builtin, arrays, functions, getline, `-v`, errors | 260 |
 | Copy semantics | editor-buffer carry and rollback on a failed `cp` | `tests/CopyBuffers.lua` |
 | DataModel behaviour | everything with no bash equivalent — `cp`/`mv`/`rm` on Instances, `cd`/`PWD`/`OLDPWD`, `find -delete` and `-o` scoping, `diff -r`, the `.luau` parse-check rule, stderr interleaving through real handlers | `fs/ShellTests.lua`, run inside `Shell.selfTest` |

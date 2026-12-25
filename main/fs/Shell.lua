@@ -817,7 +817,8 @@ end
 -- on different inputs.
 local TR_CLASSES: { [string]: string } = {
 	alpha = "%a", digit = "%d", alnum = "%w", space = "%s", punct = "%p",
-	upper = "%u", lower = "%l", cntrl = "%c", xdigit = "%x", print = "%g%s", graph = "%g",
+	upper = "%u", lower = "%l", cntrl = "%c", xdigit = "%x", print = "[%g ]", graph = "%g",
+	blank = "[ \t]",
 }
 
 -- Escape sequences tr accepts inside a set. Without these `tr -d '\n'` deleted a
@@ -1423,6 +1424,7 @@ HANDLERS.cat = function(self, argv, stdin)
 		or flags["-T"] or flags["-A"] or flags["-v"])
 
 	if #operands == 0 and stdin then
+		self.stdinRead = true
 		return plain and stdin or catRender(stdin, flags)
 	end
 	if #operands <= 1 then
@@ -1466,16 +1468,16 @@ HANDLERS.cat = function(self, argv, stdin)
 		end
 		if not s then
 			parts[#parts + 1] = "cat: " .. tostring(err) .. "\n"
-		elseif plain then
-			parts[#parts + 1] = s
 		else
-			parts[#parts + 1] = catRender(s, flags)
+			parts[#parts + 1] = s
 		end
 	end
 	if #notes > 0 then
 		note(table.concat(notes, "\n"))
 	end
-	return table.concat(parts)
+	-- Reshaped as one stream, so -n goes on counting into the next file.
+	local text = table.concat(parts)
+	return plain and text or catRender(text, flags)
 end
 
 -- stat -c's format specifiers, limited to the fields that actually exist. %U/%G
@@ -1557,7 +1559,10 @@ local function textInput(self: any, operands: { string }, stdin: string?): (stri
 		if not source then return nil, "not a script: " .. instancePath(target) end
 		return source, nil
 	end
-	if stdin then return stdin, nil end
+	if stdin then
+		self.stdinRead = true
+		return stdin, nil
+	end
 	return nil, "requires a file operand or piped input"
 end
 
@@ -1570,6 +1575,7 @@ export type TextInput = { path: string?, text: string }
 local function inputs(self: any, operands: { string }, stdin: string?): ({ TextInput }?, string?)
 	if #operands == 0 then
 		if stdin then
+			self.stdinRead = true
 			return { { path = nil, text = stdin } }, nil
 		end
 		return nil, "requires a file operand or piped input"
@@ -1608,7 +1614,8 @@ local function joinFiles(parts: { { path: string?, body: string } },
 		return table.concat(out)
 	end
 	for _, part in ipairs(parts) do
-		out[#out + 1] = string.format("==> %s <==\n%s", part.path or "standard input", part.body)
+		local name = part.path ~= "-" and part.path or "standard input"
+		out[#out + 1] = string.format("==> %s <==\n%s", name, part.body)
 	end
 	return table.concat(out, "\n")
 end
@@ -2756,7 +2763,7 @@ HANDLERS.help = function(_, argv)
 		return fail("help", topic .. ": " .. why)
 	end
 	-- bash's help takes a pattern, so `help gr*` works. nameMatcher is the one
-	-- --include and which already use, which also makes a bare substring match:
+	-- which already uses, which also makes a bare substring match:
 	-- `help ec` finds echo.
 	local matches = nameMatcher(topic)
 	local found: { string } = {}
@@ -2934,6 +2941,7 @@ HANDLERS.grep = function(self, argv, stdin)
 	-- Piped in: filter the stream. A path operand still wins, the way it does in
 	-- a shell: `grep x file` ignores stdin.
 	if stdin and not path then
+		self.stdinRead = true
 		-- One pcall for the whole stream: the only thing that throws is the
 		-- engine's step budget, and a pattern too expensive for one line is too
 		-- expensive for all of them.
@@ -2966,10 +2974,21 @@ HANDLERS.grep = function(self, argv, stdin)
 			or miss("no matches")
 	end
 
-	local scope = {
-		include = valueOf(values, "--include") and nameMatcher(valueOf(values, "--include") :: string) or nil,
-		exclude = valueOf(values, "--exclude") and nameMatcher(valueOf(values, "--exclude") :: string) or nil,
-	}
+	-- Globs over the whole name, any number of them: --include=*.{lua,txt} is two.
+	local function named(globs: { string }?): ((string) -> boolean)?
+		if not globs then return nil end
+		local each = {}
+		for index, glob in ipairs(globs) do
+			each[index] = nameMatcher(glob, { exact = true, caseSensitive = true })
+		end
+		return function(name)
+			for _, matches in ipairs(each) do
+				if matches(name) then return true end
+			end
+			return false
+		end
+	end
+	local scope = { include = named(values["--include"]), exclude = named(values["--exclude"]) }
 	local hits, err = self:grep(programs, path, opts, scope)
 	if not hits then
 		-- -s is grep's "suppress messages about unreadable files". A path that
@@ -4326,7 +4345,7 @@ HANDLERS.awk = function(self, argv, stdin)
 			environ[name] = state.vars[name]
 		end
 	end
-	local out, err, code = Awk.run({
+	local run: Awk.RunOptions = {
 		program = program, fs = valueOf(values, "-F"), assigns = values["-v"],
 		operands = operands, stdin = stdin, environ = environ, breathe = Fs.breather(),
 		read = function(path: string): (string?, string?)
@@ -4338,7 +4357,11 @@ HANDLERS.awk = function(self, argv, stdin)
 			local _, writeErr = self:write(path, (existing and getSource(existing) or "") .. text)
 			return writeErr
 		end,
-	})
+	}
+	local out, err, code = Awk.run(run)
+	if run.stdinRead then
+		self.stdinRead = true
+	end
 	if err ~= "" then
 		note((err:gsub("\n$", "")))
 	end
@@ -4349,11 +4372,18 @@ end
 HANDLERS.tr = function(self, argv, stdin)
 	local flags, _, operands = parse(argv)
 	local set1 = expandTrSet(operands[1] or "")
-	-- -d and -s take one set; only a translation needs two. Requiring two
-	-- unconditionally is why `tr -d '\n'` failed even once the escape was
-	-- understood.
-	local oneSet = flags["-d"] or flags["-s"]
-	local set2 = expandTrSet(operands[2] or "")
+	-- -d takes one set, a translation two, -s either, and -d with -s two: what to
+	-- delete and what to squeeze. Requiring two unconditionally is why `tr -d '\n'`
+	-- failed even once the escape was understood.
+	local oneSet = flags["-d"] and not flags["-s"]
+	if flags["-s"] and not flags["-d"] then
+		-- With nothing piped in, a second operand can only be the file.
+		oneSet = #operands == 1 or #operands == 2 and not stdin
+	end
+	-- `[x*]` at the end repeats x to the length of the first set, which is what the
+	-- last character of a short second set does anyway.
+	local set2 = oneSet and "" or expandTrSet(((operands[2] or "")
+		:gsub("%[(\\?.)%*%]$", "%1"):gsub("%[(\\%d+)%*%]$", "%1")))
 	if set1 == "" or (set2 == "" and not oneSet) then
 		return fail("tr", "requires two character sets, e.g. `tr a-z A-Z` — " ..
 			"or one with -d or -s, as `tr -d '\\n'`")
@@ -4398,7 +4428,6 @@ HANDLERS.tr = function(self, argv, stdin)
 		local c = input:sub(index, index)
 		local pos = set1:find(c, 1, true)
 		if flags["-d"] and pos then
-			lastKept = nil
 			continue
 		end
 		local replacement = c
@@ -5936,15 +5965,6 @@ table.sort(COMMANDS)
 -- copy that goes stale the moment a handler is added.
 Shell.COMMANDS = COMMANDS
 
--- Commands that can consume a stream. Anything else in a pipeline is a mistake
--- worth naming: `ls | ls` silently ignoring its input is how a wrong answer
--- looks exactly like a right one.
-local STDIN_COMMANDS: { [string]: boolean } = {
-	cat = true, grep = true, egrep = true, fgrep = true,
-	head = true, tail = true, wc = true, sort = true, uniq = true, shuf = true,
-	sed = true, tr = true, cut = true, awk = true,
-}
-
 -- One command, already expanded. `stdin` is a heredoc body or the previous
 -- stage's output. Copied, so stripping `command` below leaves the caller's argv
 -- alone: the runtime reads argv[1] again after this returns.
@@ -6001,7 +6021,6 @@ end
 -- text; cat and echo retain their byte semantics at this boundary.
 function runtimeApi()
 	return {
-		consumes = STDIN_COMMANDS,
 		breathe = Fs.breather(),
 		list = function(term, path)
 			local rows = term:ls(path) or {}

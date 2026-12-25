@@ -97,12 +97,12 @@ local function getSource(inst: Instance): string?
 end
 Fs.getSource = getSource
 
--- The file behind a `<(cmd)`: a script in no tree, so everything that takes a path
+-- The file behind a `<(cmd)`, or behind `-`: a script in no tree, so everything that takes a path
 -- reads one like any other. Its text is kept here rather than in .Source, which
 -- drops carriage returns on the way in and stops at 200,000 characters.
 function Fs.scratchFile(path: string, text: string): Instance
 	local inst = Instance.new("ModuleScript")
-	inst.Name = path:sub(2) -- instancePath puts the first slash back
+	inst.Name = path
 	scratch[inst] = text
 	return inst
 end
@@ -424,7 +424,7 @@ local function instancePath(inst: Instance): string
 		current = current.Parent
 	end
 	if not current then
-		return "/" .. inst.Name
+		return (scratch[inst] and "" or "/") .. inst.Name
 	end
 	for i = 1, #parts // 2 do
 		parts[i], parts[#parts + 1 - i] = parts[#parts + 1 - i], parts[i]

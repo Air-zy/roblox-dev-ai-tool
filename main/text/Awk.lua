@@ -1972,6 +1972,7 @@ local function readInput(rt: any, name: string): string
 		if rt.stdin == nil then
 			fatal("`" .. name .. "' names standard input, and nothing was piped in")
 		end
+		rt.host.stdinRead = true
 		return rt.stdin
 	elseif name == "/dev/null" then
 		return ""
@@ -2020,7 +2021,7 @@ local function nextMainRecord(rt: any): (string?, string?)
 			if rt.usedFile or rt.stdinTaken then
 				return nil
 			end
-			rt.stdinTaken = true
+			rt.stdinTaken, rt.host.stdinRead = true, true
 			if rt.stdin == nil then
 				return nil, "needs input: a file operand, or text piped in"
 			end
@@ -2039,6 +2040,7 @@ EVAL.getline = function(rt, node)
 			local content
 			if name == "-" or name == "/dev/stdin" then
 				content = rt.stdin
+				rt.host.stdinRead = true
 			elseif name == "/dev/null" then
 				content = ""
 			else
@@ -2620,6 +2622,7 @@ export type RunOptions = {
 	assigns: { string }?,
 	operands: { string }?,
 	stdin: string?,
+	stdinRead: boolean?, -- set by the run, when the program reached it
 	environ: { [string]: string }?,
 	read: (string) -> (string?, string?),
 	write: (string, string, boolean) -> string?,

@@ -6,7 +6,7 @@ local Words = require(script.Parent:WaitForChild("ShellWords"))
 local Builtins = require(script.Parent:WaitForChild("ShellBuiltins"))
 local Runtime = {}
 
-Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit", "set" }
+Runtime.COMMANDS = { ":", "true", "false", "printf", "read", "export", "unset", "local", "return", "break", "continue", "exit", "set", "shift", "eval" }
 -- Output is an ordered list of { fd, text } chunks rather than one stdout string
 -- and one stderr string. Two strings cannot record that `echo a; cat missing;
 -- echo b` wrote a, then the error, then b: replaying them stream by stream put
@@ -126,7 +126,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 	if depth > 32 then return errorResult("shell call depth exceeds 32") end
 	local state = terminal.shellState
 	local runList, runNode
-	local loopDepth = 0
+	local loopDepth, evals = 0, 0
 	-- Above zero while something is testing the status, where set -e must not act.
 	local guard = guarded and 1 or 0
 	local function tick()
@@ -303,6 +303,32 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			end
 			return result()
 		end
+		if cmd == "shift" then
+			local at = argv[2] == "--" and 3 or 2
+			local count = tonumber(argv[at] or "1")
+			if #argv > at or not count or count % 1 ~= 0 then
+				return errorResult("shift: " .. (#argv > at and "too many arguments" or argv[at] .. ": numeric argument required"))
+			end
+			if count < 0 then return result("", 1, "bash: shift: " .. count .. ": shift count out of range\n") end
+			-- More than there are shifts nothing, and only the status says so.
+			if count > #state.args then return result("", 1) end
+			state.args = table.move(state.args, count + 1, #state.args, 1, {})
+			return result()
+		end
+		-- In this scope, not a child's: its assignments, its `return` and its `break`
+		-- belong to the line that called it.
+		if cmd == "eval" then
+			local at = argv[2] == "--" and 3 or 2
+			if at == 2 and argv[2] and argv[2]:find("^%-.") then return errorResult("eval: " .. argv[2] .. ": invalid option") end
+			local ok, list = pcall(Syntax.parse, table.concat(argv, " ", at))
+			if not ok then return errorResult("eval: " .. tostring(list)) end
+			if #list == 0 then return result() end
+			if evals >= 32 then return errorResult("eval depth exceeds 32") end
+			evals += 1
+			local answer = runList(list, stream)
+			evals -= 1
+			return answer
+		end
 		if cmd == "unset" then
 			local start, functions = 2, false
 			if argv[start] == "-f" then functions = true; start += 1 elseif argv[start] == "-v" or argv[start] == "--" then start += 1 end
@@ -371,8 +397,17 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			local handled = builtin(argv, stream)
 			if handled then return handled end
 			local stdin = stream.connected and stream.text:sub(stream.at) or nil
+			local files = terminal.files
+			if stdin and table.find(argv, "-", 2) then
+				terminal.files = table.clone(files or {})
+				terminal.files["-"] = api.file("-", stdin)
+			end
+			-- Set by whatever reads it. Going by the command's name instead ended
+			-- `while read f; do grep x "$f"; done` after one file.
+			terminal.stdinRead = false
 			local answer = api.command(terminal, argv, stdin, stream)
-			if stdin ~= nil and api.consumes[argv[1]] then stream.at = #stream.text + 1 end
+			terminal.files = files
+			if terminal.stdinRead then stream.at = #stream.text + 1 end
 			-- ponytail: a handler returns its whole stdout and its whole stderr, so
 			-- ONE command's two streams still concatenate rather than interleave.
 			-- Ceiling: per-command ordering. Upgrade path is handlers writing chunks.

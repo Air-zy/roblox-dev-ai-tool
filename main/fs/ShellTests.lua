@@ -502,6 +502,17 @@ function Regression.run(Terminal, Shell)
 		check("sed -s -n '$p' one.txt two.txt | cat -E", "$\nb$")
 		check("sed -i 1d one.txt two.txt 2>/dev/null; cat -E one.txt two.txt", "$\n")
 		check("find . -name '[!t]*.txt' -exec echo hit \\;", "hit\nhit")
+		-- A command given a file leaves the loop's own input alone.
+		term:shell("printf 'a\\nb\\n' > p.txt; printf 'b\\n' > pp.txt; printf 'p.txt\\npp.txt\\n' > list.txt")
+		check('while read -r f; do grep -c b "$f"; sed -n 1p "$f"; done < list.txt', "1\na\n1\nb")
+		check("echo in | cat p.txt - | wc -l; echo b | diff - pp.txt && echo same", "3\nsame")
+		check("echo x | head -n 1 - pp.txt | head -n 1", "==> standard input <==")
+		contains("echo b | rm -", "not a regular file")
+		check("cat -n p.txt pp.txt | tail -n 1", "     3\tb")
+		-- --include is a glob over the whole name, and repeats.
+		check("grep -rl b . --include=p.txt | wc -l; grep -rl b . --include=P.txt | wc -l", "1\n0")
+		check("grep -rl b . --include='p.*' --include='pp*' | wc -l", "2")
+		check("grep -rl b . --exclude=p.txt | wc -l", "1")
 		term:shell("cd ..; rm -r lines")
 
 		-- A prefix assignment in front of a special builtin persists; in front of

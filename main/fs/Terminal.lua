@@ -63,8 +63,11 @@ end
 
 -- The cwd is the only per-terminal state; path resolution itself is stateless.
 function Terminal:resolve(path: string?): (Instance?, string?, string?)
-	local file = self.files and self.files[path] -- a <(cmd), see ShellRuntime
-	if file then return file end
+	local file = self.files and self.files[path] -- a <(cmd) or -, see ShellRuntime
+	if file then
+		if path == "-" then self.stdinRead = true end
+		return file
+	end
 	return Fs.resolve(self.cwd, path)
 end
 
@@ -165,7 +168,8 @@ function Terminal:cat(path: string?): (string?, string?, string?)
 		local lines = splitLines(source)
 		-- `self.toFile` is stdout going to a file rather than to the model, and
 		-- this cap is only about what the model has to read: see ShellRuntime.runList.
-		if self.toFile or #lines <= MAX_CAT_LINES then
+		-- A <(cmd) or - has no path to page through, and piped input is not cut.
+		if self.toFile or #lines <= MAX_CAT_LINES or self.files and self.files[path] == target then
 			return source, nil
 		end
 		-- The range form rather than `head | tail`, which needed a subtraction on
