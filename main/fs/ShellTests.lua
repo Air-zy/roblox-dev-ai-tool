@@ -469,7 +469,20 @@ function Regression.run(Terminal, Shell)
 		file("hay", "alpha one\nbeta two")
 		check("grep alpha hay.luau", "alpha one")
 		check("printf '[%s]' \"$(grep alpha hay.luau)\"", "[alpha one]")
-		check("grep -n beta hay.luau", "2: beta two")
+		check("grep -n beta hay.luau", "2:beta two")
+		-- <(cmd) is a file for one statement: read by anything, changed by nothing.
+		check("cat <(cat hay.luau) <(echo end) | grep -c a", "2")
+		check("x=<(echo q); cat $x 2>/dev/null; echo $?", "2")
+		contains("cp <(echo hi) copied.luau", "not a regular file")
+		contains("sed -i s/a/b/ <(echo a)", "not a regular file")
+		-- Not cut at cat's 1000 lines: it is a file, not the reply.
+		term:shell("{ seq 1 800; seq 801 1500; } > long.txt")
+		check("wc -l < <(cat long.txt)", "1500")
+		check("diff <(cat long.txt) long.txt && echo same", "same")
+		term:shell("rm long.txt")
+		check("[[ -f hay.luau && -s hay.luau && -d . && ! -d hay.luau ]] && echo files", "files")
+		check("[[ -r hay.luau ]] 2>/dev/null; echo $?", "2")
+		contains("[[ -r hay.luau ]]", "no permissions")
 		check("grep -H alpha hay.luau", root .. "/hay\n  alpha one")
 
 		-- A prefix assignment in front of a special builtin persists; in front of

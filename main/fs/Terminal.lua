@@ -63,6 +63,8 @@ end
 
 -- The cwd is the only per-terminal state; path resolution itself is stateless.
 function Terminal:resolve(path: string?): (Instance?, string?, string?)
+	local file = self.files and self.files[path] -- a <(cmd), see ShellRuntime
+	if file then return file end
 	return Fs.resolve(self.cwd, path)
 end
 
@@ -71,6 +73,9 @@ end
 -- of them -- and reading is left alone.
 local function unique(self: any, path: string?, verb: string): (Instance?, string?, boolean)
 	local inst, err, duplicate = self:resolve(path)
+	if inst and self.files and inst == self.files[path] then
+		return nil, string.format("cannot %s %s: it is a command's output, not a regular file", verb, path), true
+	end
 	if inst and duplicate then
 		return nil, string.format("refusing to %s an ambiguous path: %s. `ls -i` and " ..
 			"`find -inum` tell duplicates apart", verb, duplicate), true

@@ -84,7 +84,8 @@ function Syntax.literal(raw: string): string
 	return table.concat(out)
 end
 
-function scanWord(text: string, start: number): number
+-- `regex` is the word after =~, where ( ) and | belong to the pattern.
+function scanWord(text: string, start: number, regex: boolean?): number
 	local i, quote = start, nil
 	while i <= #text do
 		local c = text:sub(i, i)
@@ -99,6 +100,9 @@ function scanWord(text: string, start: number): number
 		elseif quote then if c == quote then quote = nil end; i += 1
 		elseif text:sub(i, i + 1) == "$'" then i = ansiQuote(text, i)
 		elseif c == "'" or c == '"' then quote = c; i += 1
+		elseif text:sub(i, i + 1) == "<(" then i = substitutionEnd(text, i + 2, ")", 1)
+		elseif regex and c == "(" then i = substitutionEnd(text, i + 1, ")", 1)
+		elseif regex and c == "|" then i += 1
 		elseif c:match("[%s;|&<>()]") then break
 		else i += 1 end
 	end
@@ -111,6 +115,7 @@ function Syntax.lex(text: string): { any }
 	text = text:gsub("\r\n", "\n")
 	local tokens, pending, i = {}, {}, 1
 	local expectDelimiter = nil
+	local conditional = false -- between [[ and ]]
 	while i <= #text do
 		local c = text:sub(i, i)
 		if c == "\\" and text:sub(i + 1, i + 1) == "\n" then i += 2
@@ -136,19 +141,24 @@ function Syntax.lex(text: string): { any }
 		elseif c:match("%s") then i += 1
 		else
 			local tail = text:sub(i)
-			local op = tail:match("^([012]?<<%-)") or tail:match("^([012]?<<)")
-				or tail:match("^([012&]?>>)") or tail:match("^([012]?>&[012%-])")
-				or tail:match("^([012&]?>)") or tail:match("^([012]?<)")
-				or tail:match("^(&&)") or tail:match("^(||)") or tail:match("^(;;)")
-				or tail:match("^([;|&()])")
+			local regex = conditional and tokens[#tokens].raw == "=~" and not tail:find("^[;&<>)]")
+			local op = nil
+			if not regex and not tail:find("^[012]?<%(") then
+				op = tail:match("^([012]?<<%-)") or tail:match("^([012]?<<)")
+					or tail:match("^([012&]?>>)") or tail:match("^([012]?>&[012%-])")
+					or tail:match("^([012&]?>)") or tail:match("^([012]?<)")
+					or tail:match("^(&&)") or tail:match("^(||)") or tail:match("^(;;)")
+					or tail:match("^([;|&()])")
+			end
 			local token
 			if op then
 				token = { raw = op, op = true }
 				i += #op
 			else
-				local finish = scanWord(text, i)
+				local finish = scanWord(text, i, regex)
 				local raw = text:sub(i, finish - 1)
 				token = { raw = raw, quoted = raw:find("['\"\\]") ~= nil }
+				if raw == "[[" then conditional = true elseif raw == "]]" then conditional = false end
 				i = finish
 			end
 			tokens[#tokens + 1] = token
@@ -176,6 +186,11 @@ function Syntax.tokenize(text: string): ({ string }?, string?, { [number]: boole
 	for i, token in ipairs(tokens) do argv[i] = Syntax.literal(token.raw); quoted[i] = token.quoted end
 	return argv, nil, quoted
 end
+
+-- The operators [[ ]] takes between two words.
+local BINARY = { ["="] = true, ["=="] = true, ["!="] = true, ["=~"] = true, ["<"] = true, [">"] = true,
+	["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true,
+	["-nt"] = true, ["-ot"] = true, ["-ef"] = true }
 
 function Syntax.parse(text: string): any
 	local tokens, at, depth = Syntax.lex(text), 1, 0
@@ -208,6 +223,42 @@ function Syntax.parse(text: string): any
 		if token.raw:find(">&", 1, true) then into[#into + 1] = { op = token.raw }
 		else into[#into + 1] = { op = token.raw, word = word(), body = token.body, expand = token.expand } end
 		return true
+	end
+	-- What is inside [[ ]]: ! and parentheses bind tightest, then &&, then ||. Words
+	-- stay unexpanded, because && and || skip the ones they do not need.
+	local function condition(): any
+		local function operand(): any
+			if not tokens[at] or tokens[at].op or is("]]") then
+				bad("[[: expected a word, got " .. (tokens[at] and tokens[at].raw or "end of input"))
+			end
+			return word()
+		end
+		local function term(): any
+			depth += 1
+			if depth > 64 then bad("shell syntax nested more than 64 deep") end
+			newlines()
+			local node
+			if is("!") then at += 1; node = { op = "!", left = term() }
+			elseif is("(") then at += 1; node = condition(); expect(")")
+			else
+				local left = operand()
+				local op = tokens[at]
+				if left.raw:find("^%-[abcdefghknoprstuvwxzGLNORS]$") then node = { op = left.raw, left = operand() }
+				elseif op and not op.quoted and BINARY[op.raw] then at += 1; node = { op = op.raw, left = left, right = operand() }
+				else node = { op = "-n", left = left } end
+			end
+			newlines()
+			depth -= 1
+			return node
+		end
+		local function both(): any
+			local left = term()
+			while is("&&") do at += 1; left = { op = "&&", left = left, right = term() } end
+			return left
+		end
+		local left = both()
+		while is("||") do at += 1; left = { op = "||", left = left, right = both() } end
+		return left
 	end
 	local closing = { ["then"] = true, ["elif"] = true, ["else"] = true, ["fi"] = true,
 		["do"] = true, ["done"] = true, ["esac"] = true, ["}"] = true, [")"] = true }
@@ -260,6 +311,8 @@ function Syntax.parse(text: string): any
 				if is(";;") then at += 1; newlines() else break end
 			end
 			expect("esac")
+		elseif is("[[") then
+			at += 1; node.kind = "condition"; node.test = condition(); expect("]]")
 		elseif is("{") or is("(") then
 			local close = is("{") and "}" or ")"
 			node.kind = is("{") and "group" or "subshell"; at += 1

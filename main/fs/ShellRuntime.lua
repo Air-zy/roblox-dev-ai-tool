@@ -32,6 +32,9 @@ local function errorResult(err: any): any return result("", 2, "bash: " .. tostr
 -- set's options, by letter and by name. -E is accepted and ignored: it extends
 -- the ERR trap, and there are no traps.
 local OPTIONS = { e = "errexit", u = "nounset", errexit = "errexit", nounset = "nounset", pipefail = "pipefail" }
+-- [[ ]]'s operators, by how their right side is read.
+local MATCHING = { ["="] = true, ["=="] = true, ["!="] = true }
+local ARITHMETIC = { ["-eq"] = true, ["-ne"] = true, ["-lt"] = true, ["-le"] = true, ["-gt"] = true, ["-ge"] = true }
 local function validName(name: string): boolean return name:match("^[%a_][%w_]*$") ~= nil end
 
 -- POSIX special builtins. A prefix assignment in front of one PERSISTS after the
@@ -79,6 +82,7 @@ local function fork(terminal: any): any
 	child.shellState = {
 		vars = table.clone(old.vars), exported = table.clone(old.exported), functions = table.clone(old.functions),
 		args = table.clone(old.args), status = old.status, locals = {}, options = table.clone(old.options),
+		matches = old.matches,
 	}
 	-- Function context crosses a fork: `local` and `return` are still valid in a
 	-- subshell, a pipeline stage or a substitution written inside a function.
@@ -136,9 +140,10 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		exists = function(path) return terminal:resolve(path) ~= nil end,
 	}
 	context.diagnostics = {}
-	context.capture = function(source)
+	context.capture = function(source, toFile)
 		local child = fork(terminal)
-		child.shellState.options.errexit = nil -- as bash does outside POSIX mode
+		child.toFile = toFile or child.toFile
+		if not toFile then child.shellState.options.errexit = nil end -- $( ) only, outside POSIX mode
 		local captured = execute(Syntax.parse(source), child, api, budget, { text = "", at = 1 }, depth + 1, guard > 0)
 		context.captureStatus = captured.code
 		-- Only stdout is substituted; a diagnostic is never interpolated as a
@@ -152,10 +157,23 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		if diagnostics ~= "" then context.diagnostics[#context.diagnostics + 1] = diagnostics end
 		return text(captured, 1)
 	end
+	-- <(cmd): the output as a file, under the name bash gives it, until the end of
+	-- the statement that asked. A new table each time, so a fork's stay its own.
+	context.file = function(source)
+		local status = context.captureStatus
+		local body = context.capture(source, true)
+		context.captureStatus = status
+		local files, fd = table.clone(terminal.files or {}), 63
+		while files["/dev/fd/" .. fd] do fd -= 1 end
+		local path = "/dev/fd/" .. fd
+		files[path] = api.file(path, body)
+		terminal.files = files
+		return path
+	end
 	-- Every caller checks context.fatal next and returns fatal(). A throw would
 	-- take the output the line has already printed down with it.
 	local function expand(raw: string, mode: string?): { string }
-		context.args, context.nounset = state.args, state.options.nounset
+		context.args, context.nounset, context.matches = state.args, state.options.nounset, state.matches
 		local ok, words = pcall(Words.expand, raw, context, mode)
 		if ok then return words end
 		if type(words) ~= "table" then error(words, 0) end
@@ -367,8 +385,57 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 		return r
 	end
 
+	-- The status of a [[ ]] expression: 0 true, 1 false, 2 could not tell. The caller
+	-- checks context.fatal, as with expand.
+	local function holds(test: any): number
+		local op = test.op
+		if op == "!" then return holds(test.left) == 0 and 1 or 0 end
+		if op == "&&" or op == "||" then
+			local code = holds(test.left)
+			if context.fatal or (code == 0) == (op == "||") then return code end
+			return holds(test.right)
+		end
+		local function complain(message: string)
+			context.diagnostics[#context.diagnostics + 1] = "bash: [[: " .. message .. "\n"
+		end
+		local arithmetic = ARITHMETIC[op]
+		local argv = { "test" }
+		for _, side in ipairs({ test.left, test.right }) do
+			local raw, mode = side.raw, "assignment"
+			if arithmetic then raw = "$((" .. raw .. "))"
+			elseif side == test.right then mode = op == "=~" and "regex" or MATCHING[op] and "pattern" or mode end
+			local ok, words = pcall(expand, raw, mode)
+			if not ok then
+				if not arithmetic then error(words, 0) end
+				complain(tostring(words)); return 1
+			end
+			if context.fatal then return 1 end
+			argv[#argv + 1] = table.concat(words)
+		end
+		local left, right = argv[2], argv[3]
+		if op == "-n" or op == "-z" then return (left == "") == (op == "-z") and 0 or 1 end
+		if op == "-v" then return state.vars[left] ~= nil and 0 or 1 end
+		if MATCHING[op] then return Words.matches(right, left) == (op ~= "!=") and 0 or 1 end
+		if op == "<" then return left < right and 0 or 1 elseif op == ">" then return left > right and 0 or 1 end
+		if op == "=~" then
+			local matches, err = api.match(right, left)
+			if err then complain(err); return 2 end
+			state.matches = matches or {}
+			return matches and 0 or 1
+		end
+		-- Files and numbers are what `test` already answers.
+		table.insert(argv, right and 3 or 2, op)
+		local answer = api.command(terminal, argv, nil, nil)
+		if answer.err ~= "" then context.diagnostics[#context.diagnostics + 1] = "bash: " .. answer.err end
+		return answer.code
+	end
+
 	local function core(node: any, stream: any): any
 		if node.kind == "simple" then return simple(node, stream) end
+		if node.kind == "condition" then
+			local code = holds(node.test)
+			return context.fatal and fatal() or result("", code)
+		end
 		if node.kind == "function" then state.functions[node.name] = node.body; return result() end
 		if node.kind == "group" then return runList(node.body, stream) end
 		if node.kind == "subshell" then return contained(execute(node.body, fork(terminal), api, budget, stream, depth + 1, guard > 0)) end
@@ -544,7 +611,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			-- On the terminal because fork() clones it, so every stage, loop body and
 			-- called function inherits it, and Runtime.run clears it, so an error
 			-- thrown past this restore cannot leave the caps off for the session.
-			local outerToFile = terminal.toFile
+			local outerToFile, outerFiles = terminal.toFile, terminal.files
 			local tail = statement.stages[#statement.stages]
 			terminal.toFile = terminal.toFile or (tail ~= nil and writesFile(tail))
 			-- set -e leaves a status alone when something looks at it: everything
@@ -568,7 +635,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 				end
 				inputStream = { text = text(last, 1), at = 1, connected = true, preserveNewline = last.preserveNewline }
 			end
-			terminal.toFile = outerToFile
+			terminal.toFile, terminal.files = outerToFile, outerFiles
 			if tested then guard -= 1 end
 			if state.options.pipefail then last.code = failing end
 			if statement.negate then last.code = last.code == 0 and 1 or 0 end
@@ -578,7 +645,7 @@ local function execute(ast: any, terminal: any, api: any, budget: any, input: an
 			-- A group, if, loop or case is not itself checked, only the commands in
 			-- it, so `{ false && true; }` carries on while `(false && true)` ends.
 			if state.options.errexit and last.code ~= 0 and guard == 0 and not tested and not last.flow
-				and (#statement.stages > 1 or tail.kind == "simple" or tail.kind == "subshell") then
+				and (#statement.stages > 1 or tail.kind == "simple" or tail.kind == "subshell" or tail.kind == "condition") then
 				last.flow = "exit"
 			end
 			if last.flow then break end
@@ -601,11 +668,11 @@ function Runtime.run(terminal: any, line: string?, api: any): (string, number)
 	-- later line at its first empty grep. Put back after, because find -exec runs
 	-- a line inside a line.
 	local state = terminal.shellState
-	local options = state.options
+	local options, files = state.options, terminal.files
 	state.options = {}
 	local ran, answer = pcall(execute, ast, terminal, api, { steps = 10000, bytes = 0 },
 		{ text = "", at = 1 }, 0, false)
-	state.options = options
+	state.options, terminal.files = options, files
 	if not ran then terminal.shellState.status = 2; return "bash: " .. tostring(answer), 2 end
 	terminal.shellState.status = answer.code
 	local pieces = {}

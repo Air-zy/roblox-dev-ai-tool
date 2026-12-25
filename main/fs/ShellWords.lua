@@ -383,6 +383,7 @@ local function braces(raw: string, depth: number): { string }
 		elseif quote ~= "'" and c == "`" then i = Syntax.substitutionEnd(raw, i + 1, "`", 1); continue
 		elseif quote then if c == quote then quote = nil end
 		elseif raw:sub(i, i + 1) == "$'" then i = Syntax.ansiQuote(raw, i); continue
+		elseif raw:sub(i, i + 1) == "<(" then i = Syntax.substitutionEnd(raw, i + 2, ")", 1); continue
 		elseif c == "'" or c == '"' then quote = c
 		elseif c == "{" then level += 1; if level == 1 then open = i; commas = {} end
 		elseif c == "," and level == 1 then commas[#commas + 1] = i
@@ -490,17 +491,23 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 					field.bytes += 1
 					if field.bytes > MAX_BYTES then bad("expansion exceeds 1000000 bytes") end
 					field.parts[#field.parts + 1] = c
-					field.patterns[#field.patterns + 1] = protected and quotedChar(c) or c == "\\" and "\\\\" or c
+					if mode == "regex" then
+						field.patterns[#field.patterns + 1] = protected and c:find("[.*+?{}%[%]^$|()\\]") and "\\" .. c or c
+					else field.patterns[#field.patterns + 1] = protected and quotedChar(c) or c == "\\" and "\\\\" or c end
 					field.magic = field.magic or (not protected and c:find("[*?%[]") ~= nil)
 				end
 			end
 		end
+		-- BASH_REMATCH, the one array: [[ =~ ]] fills it and nothing else can.
+		local matches = context.matches or {}
 		local function parameter(name: string): string?
 			if name == "?" then return tostring(context.status()) end
 			if name == "#" then return tostring(#context.args) end
 			if name == "0" then return "bash" end
 			if name:match("^%d+$") then return context.args[tonumber(name)] end
 			if name == "@" or name == "*" then return table.concat(context.args, (context.vars.IFS or " "):sub(1, 1)) end
+			local index = name == "BASH_REMATCH" and 0 or tonumber(name:match("^BASH_REMATCH%[(.*)%]$"))
+			if index then return matches[index < 0 and #matches + index + 1 or index + 1] end
 			return context.vars[name]
 		end
 		-- Every read but ${x-d} and its kin, which exist to ask about an unset name.
@@ -535,6 +542,10 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 			-- $"..." asks for a translation, and there are none: the $ just goes.
 			elseif mode ~= "heredoc" and not quote and variant:sub(i, i + 1) == '$"' then i += 1
 			elseif mode ~= "heredoc" and not quote and (c == "'" or c == '"') then quote = c; field.keep = true; i += 1
+			-- Not when nested: 1<(2) in arithmetic is a comparison.
+			elseif mode ~= "heredoc" and not quote and depth == 0 and variant:sub(i, i + 1) == "<(" then
+				local after = Syntax.substitutionEnd(variant, i + 2, ")", 1)
+				append(context.file(variant:sub(i + 2, after - 2)), true); i = after
 			elseif quote ~= "'" and variant:sub(i, i + 2) == "$((" then
 				local after = Syntax.substitutionEnd(variant, i + 2, ")", 1)
 				if variant:sub(after - 2, after - 1) ~= "))" then bad("arithmetic: missing ))") end
@@ -553,14 +564,21 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 					after = Syntax.substitutionEnd(variant, i + 2, "}", 1)
 					local expression = variant:sub(i + 2, after - 2)
 					local counted = expression:match("^#([%a_][%w_]*)$") or expression:match("^#(%d+)$")
-					if counted then value = tostring(#required(counted))
+					local element, index = expression:match("^#?(BASH_REMATCH%[([^%]]+)%])")
+					if element and expression == "#" .. element then
+						value = tostring(index:find("^[@*]$") and #matches or #required("BASH_REMATCH[" .. number(index) .. "]"))
+					elseif counted then value = tostring(#required(counted))
 					elseif expression == "#@" or expression == "#*" then value = tostring(#context.args)
 					else
-						name = expression:match("^([%a_][%w_]*)") or expression:match("^(%d+)") or expression:match("^([?@*#])")
+						name = element or expression:match("^([%a_][%w_]*)") or expression:match("^(%d+)") or expression:match("^([?@*#])")
 						if not name then bad("bad substitution: ${" .. expression .. "}") end
-						value = parameter(name)
-						words = (name == "@" or name == "*") and context.args or nil
 						local tail = expression:sub(#name + 1)
+						words = (name == "@" or name == "*") and context.args or nil
+						if element and index:find("^[@*]$") then
+							if tail ~= "" then bad("unsupported parameter expansion: ${" .. expression .. "}") end
+							name, words = index, matches
+						elseif element then name = "BASH_REMATCH[" .. number(index) .. "]" end
+						value = parameter(name)
 						local op, operand = tail:match("^(:?[%-%+%=%?])(.*)$")
 						if tail == "" then value = required(name)
 						elseif op then
@@ -632,7 +650,7 @@ function Words.expand(raw: string, context: any, mode: string?, nesting: number?
 		end
 		flush(not split)
 		for _, part in ipairs(fields) do
-			if mode == "pattern" then result[#result + 1] = part.pattern
+			if mode == "pattern" or mode == "regex" then result[#result + 1] = part.pattern
 			elseif split then for _, path in ipairs(paths(part, context)) do result[#result + 1] = path end
 			else result[#result + 1] = part.text end
 			if #result > MAX_WORDS then bad("expansion exceeds 10000 words") end

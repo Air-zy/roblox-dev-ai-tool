@@ -2778,7 +2778,7 @@ local function formatHits(hits: { any }, showPath: boolean, showLines: boolean, 
 			out[#out + 1] = indent .. "--"
 		end
 		if showLines then
-			out[#out + 1] = string.format("%s%d%s %s", indent, hit.line,
+			out[#out + 1] = string.format("%s%d%s%s", indent, hit.line,
 				hit.match and ":" or "-", hit.text)
 		else
 			out[#out + 1] = indent .. hit.text
@@ -5980,6 +5980,18 @@ function runtimeApi()
 			local source = getSource(inst)
 			return source, source == nil and ("not a file: " .. path) or nil
 		end,
+		file = Fs.scratchFile,
+		-- [[ text =~ pattern ]]: the match and its groups, nil when there is none.
+		match = function(pattern, text)
+			local program, err = Regex.compile(pattern, { ere = true })
+			if not program then return nil, "invalid regular expression `" .. pattern .. "': " .. tostring(err) end
+			local ok, first, last, groups = pcall(program.find, program, text)
+			if not ok then return nil, Regex.isBudget(first) and "that pattern is too expensive to run" or tostring(first) end
+			if not first then return nil end
+			local out = { text:sub(first, last) }
+			for index = 1, program.groups do out[index + 1] = groups[index] or "" end
+			return out
+		end,
 		write = function(term, path, content, append)
 			local existing = term:resolve(path)
 			if existing and not isScript(existing) then return "not a file: " .. path end
@@ -6452,7 +6464,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		-- flag set with nowhere to put the 3, so `-nA3` was indistinguishable from
 		-- the three flags -n -A -3. A value letter ending its bundle fixes the
 		-- whole class, which is what the rest of the flag coverage rests on.
-		{ line = "grep -nA1 beta Sample.luau", want = "2: beta\n3- gamma",
+		{ line = "grep -nA1 beta Sample.luau", want = "2:beta\n3-gamma",
 		  why = "grep -A bundled behind another flag" },
 		{ line = "grep -C 1 gamma Sample.luau",
 		  want = "beta\ngamma\ndelta", why = "grep -C both sides" },
@@ -6515,7 +6527,7 @@ function Shell.selfTest(probe: any): (boolean, string?)
 		{ line = "grep -h alpha Sample.luau", want = "alpha", why = "grep -h drops the path" },
 		{ line = "grep -H alpha Sample.luau", want = "/Sample\n  alpha",
 		  why = "-H forces the path back on, and is not -n" },
-		{ line = "grep -n alpha Sample.luau", want = "1: alpha",
+		{ line = "grep -n alpha Sample.luau", want = "1:alpha",
 		  why = "one file numbers its lines only under -n" },
 
 		-- Several statements concatenate, exactly as bash does, with nothing

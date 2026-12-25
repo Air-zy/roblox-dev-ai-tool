@@ -50,6 +50,9 @@ local function openDocument(inst: Instance): any?
 end
 Fs.openDocument = openDocument
 
+-- The text of each `<(cmd)` file, see Fs.scratchFile.
+local scratch: { [Instance]: string } = setmetatable({}, { __mode = "k" }) :: any
+
 -- Read a script's text. nil when the instance has none.
 --
 -- `.Source` is no longer the whole truth. Roblox decoupled the script editor
@@ -68,6 +71,7 @@ Fs.openDocument = openDocument
 -- lookup cannot be wrong. Ceiling: one engine call per script per grep; the
 -- cached set is the upgrade path if a place big enough to feel it turns up.
 local function getSource(inst: Instance): string?
+	if scratch[inst] then return scratch[inst] end
 	if not isScript(inst) then return nil end
 	-- Its own pcall, so a failure anywhere in the editor path falls back to
 	-- .Source rather than returning nil, nil here reads as "not a script" and
@@ -90,6 +94,16 @@ local function getSource(inst: Instance): string?
 	return nil
 end
 Fs.getSource = getSource
+
+-- The file behind a `<(cmd)`: a script in no tree, so everything that takes a path
+-- reads one like any other. Its text is kept here rather than in .Source, which
+-- drops carriage returns on the way in and stops at 200,000 characters.
+function Fs.scratchFile(path: string, text: string): Instance
+	local inst = Instance.new("ModuleScript")
+	inst.Name = path:sub(2) -- instancePath puts the first slash back
+	scratch[inst] = text
+	return inst
+end
 
 -- Fold CRLF to LF. UpdateSourceAsync has two reported bugs that both come down
 -- to carriage returns: it does nothing when ONLY the line endings changed, and

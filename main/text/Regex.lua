@@ -490,6 +490,7 @@ local function parse(source: string, ere: boolean, ignoreCase: boolean): (Node?,
 	if pos <= #source then
 		return nil, string.format("unexpected %q in pattern at position %d", peek(), pos)
 	end
+	root.groups = groupCount
 	return root, nil
 end
 
@@ -790,6 +791,7 @@ function Regex.compile(source: string, opts: { ere: boolean?, ignoreCase: boolea
 		source = source,
 		ere = ere,
 		ignoreCase = o.ignoreCase == true,
+		groups = root.groups,
 		-- ^ at the very front means only one start position is worth trying.
 		anchored = root.kind == "seq" and root.items[1] ~= nil
 			and root.items[1].kind == "anchor" and root.items[1].at == "start",
