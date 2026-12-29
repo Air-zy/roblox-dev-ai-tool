@@ -1209,6 +1209,98 @@ function Sessions.mountSidebar(parent: Instance, openSettings: () -> ()): (boole
 	make("UIListLayout", { Parent = list, Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder })
 	make("UIPadding", { Parent = list, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
 
+	-- The rows, kept from one draw to the next, by session id. Every save draws
+	-- the list, and making it again each time froze Studio for 91 ms with 254
+	-- sessions: at least twice a message, and once more per batch of tool calls.
+	local rows: { [string]: { row: any, title: any, when: any } } = {}
+	local emptyLabel = make("TextLabel", {
+		Parent = list,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 40),
+		FontFace = Theme.SANS,
+		TextSize = 12,
+		TextColor3 = Theme.TEXT_LO,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = "",
+		Visible = false,
+	})
+
+	-- What never changes about a row. `draw` fills in the rest.
+	local function makeRow(id: string)
+		local row = make("TextButton", {
+			Parent = list,
+			BackgroundColor3 = Theme.BG_INPUT,
+			BorderSizePixel = 0,
+			Size = UDim2.new(1, 0, 0, 40),
+			Text = "",
+			AutoButtonColor = false,
+		})
+		make("UICorner", { Parent = row, CornerRadius = UDim.new(0, 4) })
+		local title = make("TextLabel", {
+			Parent = row,
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, -40, 0, 20),
+			Position = UDim2.new(0, 8, 0, 3),
+			FontFace = Theme.SANS,
+			TextSize = 13,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		})
+		local when = make("TextLabel", {
+			Parent = row,
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, -40, 0, 14),
+			Position = UDim2.new(0, 8, 0, 22),
+			FontFace = Theme.SANS,
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		})
+		local remove = make("TextButton", {
+			Parent = row,
+			BackgroundTransparency = 1,
+			Size = UDim2.new(0, 28, 1, 0),
+			Position = UDim2.new(1, -28, 0, 0),
+			FontFace = Theme.ICON,
+			TextSize = 14,
+			TextColor3 = Theme.TEXT_LO,
+			Text = "trash-can",
+			-- Hidden by transparency, not Visible: an invisible button stops
+			-- receiving MouseEnter, and the row fires MouseLeave the moment the
+			-- cursor crosses onto a child, so Visible = false would make the icon
+			-- flicker itself out from under the mouse.
+			TextTransparency = 1,
+			AutoButtonColor = false,
+		})
+
+		row.MouseEnter:Connect(function()
+			remove.TextTransparency = 0
+			remove.TextColor3 = Theme.TEXT_LO
+		end)
+		row.MouseLeave:Connect(function() remove.TextTransparency = 1 end)
+		remove.MouseEnter:Connect(function()
+			remove.TextTransparency = 0
+			remove.TextColor3 = Theme.TEXT_HI
+		end)
+		remove.MouseLeave:Connect(function()
+			remove.TextTransparency = 1
+			remove.TextColor3 = Theme.TEXT_LO
+		end)
+
+		-- The drawer stays open on a switch: picking the wrong session and
+		-- picking the next one should not cost two more clicks.
+		row.MouseButton1Click:Connect(function()
+			if id == currentId and previewHolder then
+				Sessions.endPeek()
+			elseif id ~= currentId and id ~= previewId then
+				Sessions.load(id)
+			end
+		end)
+		remove.MouseButton1Click:Connect(function()
+			Sessions.delete(id)
+		end)
+		return { row = row, title = title, when = when }
+	end
+
 	local function draw()
 		-- Re-read the folders first. Under SetSetting `index` WAS the record and
 		-- only this module could change it; now the folders are, and they sit in
@@ -1216,116 +1308,47 @@ function Sessions.mountSidebar(parent: Instance, openSettings: () -> ()): (boole
 		-- from a stale copy is how a row comes to point at a session that is not
 		-- there, or how a cleared title reaches entry.title:lower() as nil.
 		rebuildIndex()
-		for _, child in ipairs(list:GetChildren()) do
-			if child:IsA("GuiObject") then child:Destroy() end
-		end
 		local order = 0
+		local listed: { [string]: boolean } = {}
 		for _, entry in ipairs(index) do
-			if entry.place == game.PlaceId
-				and (query == "" or entry.title:lower():find(query, 1, true) ~= nil) then
-				order += 1
-				-- The highlight follows what is on SCREEN, which during a peek is
-				-- the previewed session and not the one still running.
-				local viewing = if previewId ~= "" then previewId else currentId
-				local active = entry.id == viewing
-				local running = previewId ~= "" and entry.id == currentId
-				local row = make("TextButton", {
-					Parent = list,
-					BackgroundColor3 = Theme.BG_INPUT,
-					BackgroundTransparency = active and 0 or 1,
-					BorderSizePixel = 0,
-					Size = UDim2.new(1, 0, 0, 40),
-					Text = "",
-					AutoButtonColor = false,
-					LayoutOrder = order,
-				})
-				make("UICorner", { Parent = row, CornerRadius = UDim.new(0, 4) })
-				make("TextLabel", {
-					Parent = row,
-					BackgroundTransparency = 1,
-					Size = UDim2.new(1, -40, 0, 20),
-					Position = UDim2.new(0, 8, 0, 3),
-					FontFace = Theme.SANS,
-					TextSize = 13,
-					TextColor3 = active and Theme.ACCENT or Theme.TEXT_HI,
-					TextTruncate = Enum.TextTruncate.AtEnd,
-					TextXAlignment = Enum.TextXAlignment.Left,
-					Text = entry.title,
-				})
-				make("TextLabel", {
-					Parent = row,
-					BackgroundTransparency = 1,
-					Size = UDim2.new(1, -40, 0, 14),
-					Position = UDim2.new(0, 8, 0, 22),
-					FontFace = Theme.SANS,
-					TextSize = 11,
-					TextColor3 = if running then Theme.ACCENT else Theme.TEXT_LO,
-					TextXAlignment = Enum.TextXAlignment.Left,
+			if entry.place == game.PlaceId then
+				listed[entry.id] = true
+				local found = query == "" or entry.title:lower():find(query, 1, true) ~= nil
+				local drawn = rows[entry.id]
+				if found then
+					order += 1
+					if not drawn then
+						drawn = makeRow(entry.id)
+						rows[entry.id] = drawn
+					end
+					-- The highlight follows what is on SCREEN, which during a peek is
+					-- the previewed session and not the one still running.
+					local viewing = if previewId ~= "" then previewId else currentId
+					local active = entry.id == viewing
+					local running = previewId ~= "" and entry.id == currentId
+					drawn.row.LayoutOrder = order
+					drawn.row.BackgroundTransparency = active and 0 or 1
+					drawn.title.Text = entry.title
+					drawn.title.TextColor3 = active and Theme.ACCENT or Theme.TEXT_HI
+					drawn.when.TextColor3 = if running then Theme.ACCENT else Theme.TEXT_LO
 					-- The peek outlives the turn: the reader is still looking
 					-- elsewhere after it lands, so the row stops claiming to be
 					-- working but keeps saying how to get back.
-					Text = if running
+					drawn.when.Text = if running
 						then (if Agent.isBusy() then "working — click to come back" else "click to come back")
-						else ago(entry.updated),
-				})
-				local remove = make("TextButton", {
-					Parent = row,
-					BackgroundTransparency = 1,
-					Size = UDim2.new(0, 28, 1, 0),
-					Position = UDim2.new(1, -28, 0, 0),
-					FontFace = Theme.ICON,
-					TextSize = 14,
-					TextColor3 = Theme.TEXT_LO,
-					Text = "trash-can",
-					-- Hidden by transparency, not Visible: an invisible button stops
-					-- receiving MouseEnter, and the row fires MouseLeave the moment the
-					-- cursor crosses onto a child, so Visible = false would make the icon
-					-- flicker itself out from under the mouse.
-					TextTransparency = 1,
-					AutoButtonColor = false,
-				})
-
-				row.MouseEnter:Connect(function()
-					remove.TextTransparency = 0
-					remove.TextColor3 = Theme.TEXT_LO
-				end)
-				row.MouseLeave:Connect(function() remove.TextTransparency = 1 end)
-				remove.MouseEnter:Connect(function()
-					remove.TextTransparency = 0
-					remove.TextColor3 = Theme.TEXT_HI
-				end)
-				remove.MouseLeave:Connect(function()
-					remove.TextTransparency = 1
-					remove.TextColor3 = Theme.TEXT_LO
-				end)
-
-				local id = entry.id
-				-- The drawer stays open on a switch: picking the wrong session and
-				-- picking the next one should not cost two more clicks.
-				row.MouseButton1Click:Connect(function()
-					if id == currentId and previewHolder then
-						Sessions.endPeek()
-					elseif id ~= currentId and id ~= previewId then
-						Sessions.load(id)
-					end
-				end)
-				remove.MouseButton1Click:Connect(function()
-					Sessions.delete(id)
-				end)
+						else ago(entry.updated)
+				end
+				if drawn then drawn.row.Visible = found end
 			end
 		end
-		if order == 0 then
-			make("TextLabel", {
-				Parent = list,
-				BackgroundTransparency = 1,
-				Size = UDim2.new(1, 0, 0, 40),
-				FontFace = Theme.SANS,
-				TextSize = 12,
-				TextColor3 = Theme.TEXT_LO,
-				TextXAlignment = Enum.TextXAlignment.Left,
-				Text = if query == "" then "No saved sessions yet." else "Nothing matches that.",
-			})
+		for id, drawn in pairs(rows) do
+			if not listed[id] then
+				drawn.row:Destroy()
+				rows[id] = nil
+			end
 		end
+		emptyLabel.Text = if query == "" then "No saved sessions yet." else "Nothing matches that."
+		emptyLabel.Visible = order == 0
 	end
 	-- Only worth drawing while it is on screen, it stays open now, so save() can
 	-- call this on every turn without rebuilding rows nobody is looking at.
