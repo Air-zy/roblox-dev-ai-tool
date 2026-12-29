@@ -24,10 +24,10 @@
 -- freeSlot, nextId's eviction and reclaimSlots: those existed only because
 -- setting keys cannot be enumerated, and folder children can.
 --
--- The price is that ServerStorage is part of the PLACE. Sessions persist on
--- Ctrl+S rather than immediately, they ship when the place is published, they
--- replicate in Team Create, and writing one marks the place dirty. cc_active
--- covers the first of those; see the mirror in save().
+-- ServerStorage is part of the PLACE, and a place keeps every version it ever
+-- saved. So sessions are not Archivable: they last until Studio closes, and no
+-- save or publish takes them along. The latest one comes back from cc_active,
+-- see the mirror in save(). They can still replicate in Team Create.
 --
 -- Sessions are tagged with PlaceId and the list is filtered to the current place.
 -- Plugin settings are global across places, so without that filter opening the
@@ -63,12 +63,10 @@ local KEY_ACTIVE = "cc_active"
 -- A folder per session costs only that session to write, and only the one you
 -- open to read.
 --
--- The price is that ServerStorage is part of the PLACE. Sessions persist on
--- Ctrl+S rather than immediately, they are included when the place is published,
--- they replicate in Team Create, and writing one marks the place dirty. Git.lua
--- keeps the GitHub token out of the DataModel for exactly that reason; the
--- difference is that a conversation is the reader's own content rather than a
--- credential. KEY_ACTIVE covers the first of those.
+-- ServerStorage is part of the PLACE, which is why they are not Archivable, see
+-- sessionsFolder. They can still replicate in Team Create. Git.lua keeps the
+-- GitHub token out of the DataModel for exactly that reason; the difference is
+-- that a conversation is the reader's own content rather than a credential.
 local FOLDER_NAME = "AgentSessions"
 
 -- GetService, never FindFirstChild: the two return different objects the moment
@@ -121,11 +119,16 @@ end
 
 -- The sessions folder, made on first WRITE only. A place that never talks to the
 -- agent gets no folder, and a read has no business creating one.
+--
+-- Not Archivable, so saving the place leaves it out and its version history never
+-- gets a conversation. Set where a folder is MADE, here and in save(): one from
+-- before this was saved with the place, and changing it would lose what it holds.
 local function sessionsFolder(create: boolean?): Instance?
 	local folder = ServerStorage:FindFirstChild(FOLDER_NAME)
 	if not folder and create then
 		local made = Instance.new("Folder")
 		made.Name = FOLDER_NAME
+		made.Archivable = false
 		made.Parent = ServerStorage
 		folder = made
 	end
@@ -545,6 +548,7 @@ function Sessions.save()
 	if not session then
 		local made = Instance.new("Folder")
 		made.Name = currentId
+		made.Archivable = false
 		made.Parent = folder
 		session = made
 	end
@@ -568,10 +572,10 @@ function Sessions.save()
 	target:SetAttribute("provider", Provider.id)
 	rebuildIndex()
 
-	-- The crash copy. ServerStorage only reaches disk when the PLACE is saved, so
-	-- a place closed or crashed without a Ctrl+S loses everything since the last
-	-- one — including, on the first turn of a session, a message the reader would
-	-- have to retype. This runs on every save for that reason: Agent fires the
+	-- The copy that outlives Studio, and the only one: the folder is not saved with
+	-- the place. Without it, closing or crashing loses the session — including, on
+	-- the first turn, a message the reader would have to retype. This runs on every
+	-- save for that reason: Agent fires the
 	-- checkpoint as the message goes IN, which is the write that protects it.
 	--
 	-- Stubbed, unlike the archive, and that is what makes running it every time
@@ -1042,7 +1046,7 @@ function Sessions.restoreLast()
 			resetWindow()
 			replay(conversation)
 			Console.appendLine(string.format(
-				"Recovered %d messages — the place was closed without saving.",
+				"Restored your latest session — %d messages.",
 				#conversation), "system")
 			return
 		end
