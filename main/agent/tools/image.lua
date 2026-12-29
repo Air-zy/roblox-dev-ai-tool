@@ -29,21 +29,30 @@ local function notPicture(prop: string): boolean
 end
 
 -- The first property holding a picture's asset URL, walked in the API dump's
--- order (the one `cat` prints), as (id, property) or (nil, why not).
+-- order (the one `cat` prints), as (id, property) or (nil, why not). With no
+-- picture, the mesh: it has a thumbnail too, and most MeshParts have no texture.
 local function imageOf(inst: Instance): (string?, string?)
 	local names, err = Props.names(inst.ClassName)
 	if not names then return nil, err end
 	local builtin: string? = nil
+	local mesh: string?, meshProp: string? = nil, nil
 	for _, prop in ipairs(names) do
-		if not notPicture(prop) then
+		local isMesh = prop:find("Mesh") ~= nil
+		if isMesh or not notPicture(prop) then
 			local ok, value = pcall(function() return (inst :: any)[prop] end)
 			if ok and type(value) == "string" and value ~= "" then
 				local id = urlId(value)
-				if id then return id, prop end
-				if value:match("^rbxasset://") then builtin = builtin or (prop .. " = " .. value) end
+				if isMesh then
+					if id and not mesh then mesh, meshProp = id, prop end
+				elseif id then
+					return id, prop
+				elseif value:match("^rbxasset://") then
+					builtin = builtin or (prop .. " = " .. value)
+				end
 			end
 		end
 	end
+	if mesh then return mesh, meshProp end
 	return nil, if builtin
 		then builtin .. ", a built-in file with no asset id"
 		else "no picture asset in any of its properties"
@@ -192,6 +201,8 @@ return {
 		mesh.TextureId = "rbxassetid://2"
 		local shirtId, shirtProp = imageOf(shirt)
 		local meshId = imageOf(mesh)
+		mesh.TextureId = ""
+		local bareId, bareProp = imageOf(mesh)
 		shirt:Destroy()
 		mesh:Destroy()
 		if shirtId ~= "13916825311" or shirtProp ~= "ShirtTemplate" then
@@ -199,6 +210,9 @@ return {
 		end
 		if meshId ~= "2" then
 			return false, "a SpecialMesh answered with its mesh, not its texture"
+		end
+		if bareId ~= "1" or bareProp ~= "MeshId" then
+			return false, "a mesh without a texture was not shown: " .. tostring(bareProp)
 		end
 		return true
 	end,
