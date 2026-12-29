@@ -41,6 +41,12 @@ function methods:GetDescendants()
 	for _, child in ipairs(self._children) do out[#out + 1] = child; for _, item in ipairs(child:GetDescendants()) do out[#out + 1] = item end end
 	return out
 end
+-- Class selectors only, which is all the plugin asks for.
+function methods:QueryDescendants(class)
+	local out = {}
+	for _, item in ipairs(self:GetDescendants()) do if item:IsA(class) then out[#out + 1] = item end end
+	return out
+end
 function methods:FindFirstChild(name)
 	for _, child in ipairs(self._children) do if child.Name == name then return child end end
 	return nil

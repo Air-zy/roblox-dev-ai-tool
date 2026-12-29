@@ -416,15 +416,19 @@ function Terminal:grep(programs: { any }?, path: (string | { string })?, opts: F
 	-- has everywhere else and one total cannot be split back apart.
 	local counts: { { path: string, n: number } } = {}
 	-- Include the target: `grep foo Main.luau` means search Main, and walking
-	-- only descendants made that silently return "no matches". GetDescendants
+	-- only descendants made that silently return "no matches". QueryDescendants
 	-- hands back a fresh table, so prepending to it is safe.
+	--
+	-- Only the scripts, which are all grep reads. GetDescendants gave every
+	-- instance, before the first breath: 250 ms of frozen Studio in a place of
+	-- 380,000, against 47 ms for its 2,474 scripts, in the same order.
 	local scope, from = {}, {}
 	for _, root in ipairs(roots) do
 		-- A script is a file, and what it holds is searched only as the folder it
 		-- also is: `grep -r x Main`. Otherwise those lines read as Main's own.
 		local file = isScript(root.inst)
 			and not (filter.recurse and Fs.isFolder(root.typed, filter.folders))
-		local branch = file and {} or root.inst:GetDescendants()
+		local branch = file and {} or root.inst:QueryDescendants("LuaSourceContainer")
 		table.insert(branch, 1, root.inst)
 		for _, inst in ipairs(branch) do
 			if not from[inst] then scope[#scope + 1] = inst; from[inst] = root end
